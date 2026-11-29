@@ -1,0 +1,42 @@
+# OS files
+.DS_Store
+Thumbs.db
+*~
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+.kdev4/
+*.kate-swp
+
+# Temporary and backup files (including atomic-write leftovers from dnsctl)
+*.tmp
+*.bak
+*.orig
+*.rej
+dnsctl.conf.??????
+*.conf.??????
+
+# Test and mock artifacts
+tmp/
+.tmp/
+test-output/
+*.log
+
+# Local config and secrets (never commit real DNS configs or credentials)
+/etc/
+.env
+.env.*
+*.key
+*.pem
+
+# Packaging output
+dist/
+build/
+*.deb
+*.tar.gz
+
+# AI agent local state (uncomment the ones you use)
+.agents

@@ -1,6 +1,7 @@
 # dnsctl
 
 **A small, safe command-line tool to switch your system DNS on Linux.**
+
 **ابزار کوچک و امن خط فرمان برای تغییر DNS سیستم در لینوکس.**
 
 [English](#english) | [فارسی](#فارسی)

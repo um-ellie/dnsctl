@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# dnsctl - minimal, safe system-wide DNS switcher for Debian 13 (KDE).
+# Supports openresolv and NetworkManager with exact rollback and flock locking.
+set -euo pipefail
+
+ROOT="${DNSCTL_ROOT:-}"
+PATH="$PATH:${ROOT}/usr/sbin:${ROOT}/sbin"
+export PATH
+CONF_FILE="${ROOT}/etc/dnsctl.conf"
+NM_DROPIN="${ROOT}/etc/NetworkManager/conf.d/99-dnsctl.conf"
+RESOLV_CONF="${ROOT}/etc/resolv.conf"
+LOCK_FILE="${ROOT}/run/dnsctl.lock"
+RESOLVCONF_IFACE="dnsctl"
+TEST_DOMAIN="example.com"
+
+# Distinct exit codes per error category.
+EXIT_USAGE=1
+EXIT_NOSUDO=2
+EXIT_NOMGR=3
+EXIT_INVALID=4
+EXIT_NOARGS=5
+EXIT_LOCKED=6
+EXIT_BACKEND=7
+EXIT_LOOKUP=8
+EXIT_SIGNAL=9
+EXIT_ABORT=10
+
+declare -A PRESETS=(
+    [cloudflare]="1.1.1.1 1.0.0.1"
+    [google]="8.8.8.8 8.8.4.4"
+    [quad9]="9.9.9.9 149.112.112.112"
+)
+
+BACKEND="unknown"
+CFG_SERVERS=""
+TMP_FILE=""
+ROLLBACK_ARMED=0
+PREV_ACTIVE=0
+PREV_SERVERS=""
+
+die() { printf 'Error: %s\n' "$1" >&2; exit "${2:-1}"; }
+cleanup_tmp() {
+    if [ -n "$TMP_FILE" ]; then
+        rm -f "$TMP_FILE" || true
+    fi
+    return 0
+}
+
+# Restore prior DNS state if interrupted mid-change.
+on_signal() {
+    trap '' INT TERM HUP
+    if [ "$ROLLBACK_ARMED" -eq 1 ]; then
+        ROLLBACK_ARMED=0
+        rollback || true
+    fi
+    cleanup_tmp
+    printf 'Error: Interrupted by signal; previous DNS preserved.\n' >&2
+    exit "$EXIT_SIGNAL"
+}
+trap cleanup_tmp EXIT
+trap on_signal INT TERM HUP
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+
+is_valid_ipv4() {
+    local o
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+        [[ "$o" =~ ^0[0-9] ]] && return 1
+        (( 10#$o <= 255 )) || return 1
+    done
+}
+
+is_valid_ipv6() {
+    local ip="$1" count=0 seg no_dd
+    local -a segs=()
+    [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ && "$ip" != *:::* && "$ip" != "::" ]] || return 1
+    no_dd="${ip/::/:}"
+    [[ "$no_dd" != *::* ]] || return 1
+    [[ "$ip" != *::* && ( "$ip" == :* || "$ip" == *: ) ]] && return 1
+    [[ "$ip" == *::* && ( "$ip" == :[^:]* || "$ip" == *[^:]: ) ]] && return 1
+    IFS=: read -ra segs <<< "$no_dd"
+    for seg in "${segs[@]}"; do
+        [ -z "$seg" ] && continue
+        [[ "$seg" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        count=$((count + 1))
+    done
+    if [[ "$ip" == *::* ]]; then (( count < 8 )); else (( count == 8 )); fi
+}
+
+validate_ips() {
+    local ip
+    [ $# -gt 0 ] || return 1
+    for ip in "$@"; do
+        is_valid_ipv4 "$ip" || is_valid_ipv6 "$ip" || return 1
+    done
+}
+
+# Write file atomically in target directory with mode 0644 and root ownership.
+write_atomic() {
+    local target="$1" content="$2" dir
+    dir="$(dirname "$target")"
+    mkdir -p "$dir" || return 1
+    TMP_FILE="$(mktemp "${target}.XXXXXX")" || return 1
+    printf '%s\n' "$content" > "$TMP_FILE"
+    chmod 0644 "$TMP_FILE"
+    [ -z "$ROOT" ] && [ "$(id -u)" -eq 0 ] && chown 0:0 "$TMP_FILE"
+    mv -f "$TMP_FILE" "$target"
+    TMP_FILE=""
+}
+
+# Read config safely; ignore missing, unreadable, or malformed files.
+read_conf() {
+    CFG_SERVERS=""
+    [ -f "$CONF_FILE" ] && [ -r "$CONF_FILE" ] || return 0
+    local raw line key val
+    local -a ips=()
+    while IFS= read -r raw || [ -n "$raw" ]; do
+        line="$(trim "$raw")"
+        [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+        key="$(trim "${line%%=*}")"
+        val="$(trim "${line#*=}")"
+        if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
+        if [ "$key" = "SERVERS" ]; then
+            read -ra ips <<< "$val"
+            if [ "${#ips[@]}" -gt 0 ] && validate_ips "${ips[@]}"; then CFG_SERVERS="$val"; else CFG_SERVERS=""; fi
+        fi
+    done < "$CONF_FILE"
+}
+
+parse_nameservers() {
+    local list="" line
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(trim "$line")"
+        [[ "$line" =~ ^nameserver[[:space:]]+([^[:space:]#]+) ]] && list="${list:+$list }${BASH_REMATCH[1]}"
+    done
+    printf '%s' "$list"
+}
+
+# Backend detection order: (1) openresolv, (2) NetworkManager.
+detect_backend() {
+    BACKEND="unknown"
+    if command -v resolvconf >/dev/null 2>&1; then
+        local rc_real
+        rc_real="$(readlink -f "$(command -v resolvconf)" 2>/dev/null || command -v resolvconf)"
+        if [[ "$rc_real" != *resolvectl* ]] && { grep -q 'openresolv' "$rc_real" 2>/dev/null || [ -e "${ROOT}/etc/resolvconf.conf" ]; }; then
+            BACKEND="openresolv"
+            return 0
+        fi
+    fi
+    if command -v nmcli >/dev/null 2>&1 && [ "$(nmcli -t -f RUNNING general 2>/dev/null || true)" = "running" ]; then
+        BACKEND="NetworkManager"
+        return 0
+    fi
+    return 1
+}
+
+backend_status() {
+    case "$BACKEND" in
+        openresolv) [ -n "$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)" ] || [ -f "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ] ;;
+        NetworkManager) [ -f "$NM_DROPIN" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# Read dnsctl's currently active servers from the backend for exact rollback.
+backend_active_servers() {
+    local out="" line
+    case "$BACKEND" in
+        openresolv)
+            out="$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)"
+            [ -z "$out" ] && [ -r "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ] && out="$(cat "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" 2>/dev/null || true)"
+            printf '%s\n' "$out" | parse_nameservers ;;
+        NetworkManager)
+            [ -r "$NM_DROPIN" ] || return 0
+            while IFS= read -r line || [ -n "$line" ]; do
+                line="$(trim "$line")"
+                if [[ "$line" =~ ^servers=(.+)$ ]]; then printf '%s' "${BASH_REMATCH[1]//,/ }"; return 0; fi
+            done < "$NM_DROPIN" ;;
+    esac
+}
+
+backend_apply() {
+    case "$BACKEND" in
+        openresolv) printf 'nameserver %s\n' "$@" | resolvconf -m 0 -x -a "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
+        NetworkManager)
+            local IFS=,
+            local csv="$*"
+            write_atomic "$NM_DROPIN" "$(printf '# Managed by dnsctl; do not edit manually.\n[global-dns-domain-*]\nservers=%s\n' "$csv")" || return 1
+            nmcli general reload conf >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+backend_remove() {
+    case "$BACKEND" in
+        openresolv) ! backend_status || resolvconf -d "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
+        NetworkManager)
+            if [ -f "$NM_DROPIN" ]; then
+                rm -f "$NM_DROPIN"
+                nmcli general reload conf >/dev/null 2>&1 || return 1
+            fi ;;
+        *) return 1 ;;
+    esac
+}
+
+# Retry lookup up to 3 times with 1s wait so resolver reloads can settle.
+verify_lookup() {
+    local attempt
+    for attempt in 1 2 3; do
+        timeout 3 getent hosts "$TEST_DOMAIN" >/dev/null 2>&1 && return 0
+        [ "$attempt" -lt 3 ] && sleep 1
+    done
+    return 1
+}
+
+rollback() {
+    local -a prev_arr=()
+    if [ "$PREV_ACTIVE" -eq 1 ] && [ -n "$PREV_SERVERS" ]; then
+        read -ra prev_arr <<< "$PREV_SERVERS"
+        backend_apply "${prev_arr[@]}" >/dev/null 2>&1 || true
+    else
+        backend_remove >/dev/null 2>&1 || true
+    fi
+}
+
+apply_and_verify() {
+    PREV_ACTIVE=0
+    PREV_SERVERS=""
+    if backend_status; then
+        PREV_ACTIVE=1
+        PREV_SERVERS="$(backend_active_servers || true)"
+    fi
+    ROLLBACK_ARMED=1
+    if ! backend_apply "$@"; then
+        ROLLBACK_ARMED=0
+        rollback
+        die "Failed to apply DNS via $BACKEND; rolled back to previous DNS." "$EXIT_BACKEND"
+    fi
+    if ! verify_lookup; then
+        ROLLBACK_ARMED=0
+        rollback
+        die "DNS lookup check failed ($TEST_DOMAIN); rolled back to previous DNS." "$EXIT_LOOKUP"
+    fi
+    ROLLBACK_ARMED=0
+}
+
+cmd_on() {
+    local target
+    local -a servers=()
+    [ $# -eq 0 ] || die "Unknown option for dns-on: $1 (Usage: dns-on [-h|--help])" "$EXIT_USAGE"
+    detect_backend || die "No supported DNS manager found (openresolv or NetworkManager)." "$EXIT_NOMGR"
+    read_conf
+    target="${CFG_SERVERS:-${PRESETS[cloudflare]}}"
+    read -ra servers <<< "$target"
+    apply_and_verify "${servers[@]}"
+    printf 'Custom DNS enabled: %s (backend: %s).\n' "$target" "$BACKEND"
+}
+
+cmd_off() {
+    [ $# -eq 0 ] || die "Unknown option for dns-off: $1 (Usage: dns-off [-h|--help])" "$EXIT_USAGE"
+    detect_backend || die "No supported DNS manager found (openresolv or NetworkManager)." "$EXIT_NOMGR"
+    if ! backend_status; then
+        printf 'Custom DNS is already off (backend: %s).\n' "$BACKEND"
+        return 0
+    fi
+    backend_remove || die "Failed to restore DNS via $BACKEND." "$EXIT_BACKEND"
+    printf 'Custom DNS disabled; original DNS restored (backend: %s).\n' "$BACKEND"
+}
+
+cmd_set() {
+    [ $# -gt 0 ] || die "No DNS servers specified (Usage: dns-set <server|preset> [server...])." "$EXIT_NOARGS"
+    [[ "$1" == -* ]] && die "Unknown option for dns-set: $1 (Usage: dns-set <server|preset> [server...])" "$EXIT_USAGE"
+    local -a servers=()
+    if [ $# -eq 1 ] && [[ -v "PRESETS[$1]" ]]; then
+        read -ra servers <<< "${PRESETS[$1]}"
+    else
+        validate_ips "$@" || die "Invalid DNS IP address or unknown preset: $*" "$EXIT_INVALID"
+        servers=("$@")
+    fi
+    local msg="Saved DNS servers: ${servers[*]} (run dns-on to activate)."
+    if detect_backend && backend_status; then
+        apply_and_verify "${servers[@]}"
+        msg="Saved and applied DNS servers: ${servers[*]} (backend: $BACKEND)."
+    fi
+    write_atomic "$CONF_FILE" "$(printf '# dnsctl configuration\nSERVERS="%s"\n' "${servers[*]}")" \
+        || die "Failed to write config file: $CONF_FILE" "$EXIT_ABORT"
+    printf '%s\n' "$msg"
+}
+
+cmd_status() {
+    [ $# -eq 0 ] || die "Unknown option for dns-status: $1 (Usage: dns-status [-h|--help])" "$EXIT_USAGE"
+    local state="off" active="" lookup_line="failed"
+    if detect_backend && backend_status; then state="on"; fi
+    [ -r "$RESOLV_CONF" ] && active="$(parse_nameservers < "$RESOLV_CONF")"
+    [ -z "$active" ] && [ "$state" = "on" ] && active="$(backend_active_servers || true)"
+    if timeout 3 getent hosts "$TEST_DOMAIN" >/dev/null 2>&1; then lookup_line="ok"; fi
+    printf 'Custom DNS : %s\nServers    : %s\nManager    : %s\nLookup     : %s\n' \
+        "$state" "${active:-none}" "$BACKEND" "$lookup_line"
+}
+
+acquire_lock() {
+    local lock_dir old_umask
+    lock_dir="$(dirname "$LOCK_FILE")"
+    mkdir -p "$lock_dir" || die "Failed to create lock directory: $lock_dir" "$EXIT_ABORT"
+    old_umask="$(umask)"
+    umask 077
+    exec 9>"$LOCK_FILE" || { umask "$old_umask"; die "Failed to open lock file: $LOCK_FILE" "$EXIT_ABORT"; }
+    umask "$old_umask"
+    chmod 0600 "$LOCK_FILE" || die "Failed to secure lock file: $LOCK_FILE" "$EXIT_ABORT"
+    flock -n 9 || die "Another dnsctl command is already running." "$EXIT_LOCKED"
+}
+
+maybe_elevate() {
+    if [ "$(id -u)" -ne 0 ]; then
+        command -v sudo >/dev/null 2>&1 || die "Root privileges required and sudo is not installed." "$EXIT_NOSUDO"
+        exec sudo -- "$0" "$@"
+    fi
+}
+
+print_help() {
+    case "${1:-}" in
+        on|dns-on) printf 'Usage: dns-on [-h|--help]\nEnable saved custom DNS (defaults to cloudflare if unset).\n' ;;
+        off|dns-off) printf 'Usage: dns-off [-h|--help]\nRemove dnsctl custom DNS entry and restore the original system DNS.\n' ;;
+        set|dns-set) printf 'Usage: dns-set <server|preset> [server...] | [-h|--help]\nSave IPv4/IPv6 servers or a built-in preset (cloudflare, google, quad9) and apply if active.\n' ;;
+        status|dns-status) printf 'Usage: dns-status [-h|--help]\nShow custom DNS state, active servers, DNS manager, and test lookup.\n' ;;
+        *) printf 'Usage: dnsctl <on|off|set|status> [options]\nSymlinks: dns-on, dns-off, dns-set, dns-status. Run "<command> --help" for details.\n' ;;
+    esac
+}
+
+main() {
+    local inv sub a
+    local -a orig_args=("$@")
+    inv="$(basename "$0")"
+    case "$inv" in
+        dns-on) sub="on" ;; dns-off) sub="off" ;; dns-set) sub="set" ;; dns-status) sub="status" ;;
+        *) sub="${1:-}"; if [ -n "$sub" ]; then shift; fi ;;
+    esac
+    case "$sub" in ""|-h|--help|help) print_help ""; return 0 ;; esac
+    for a in "$@"; do case "$a" in -h|--help) print_help "$sub"; return 0 ;; esac; done
+    case "$sub" in
+        on|dns-on) maybe_elevate "${orig_args[@]}"; acquire_lock; cmd_on "$@" ;;
+        off|dns-off) maybe_elevate "${orig_args[@]}"; acquire_lock; cmd_off "$@" ;;
+        set|dns-set) maybe_elevate "${orig_args[@]}"; acquire_lock; cmd_set "$@" ;;
+        status|dns-status) cmd_status "$@" ;;
+        *) die "Unknown command: $sub (Usage: dnsctl <on|off|set|status> [-h|--help])" "$EXIT_USAGE" ;;
+    esac
+}
+
+main "$@"
