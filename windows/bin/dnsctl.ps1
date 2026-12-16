@@ -31,21 +31,18 @@ function Fail([string]$Message, [int]$Code = 1) {
 }
 
 function Test-ValidIPv4([string]$Ip) {
-    if ($Ip -notmatch '^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$') { return $false }
-    for ($i = 1; $i -le 4; $i++) {
-        $oct = $Matches[$i]
-        if ($oct -match '^0[0-9]') { return $false }
-        if ([int]$oct -gt 255) { return $false }
-    }
-    return $true
+    if ([string]::IsNullOrWhiteSpace($Ip)) { return $false }
+    if ($Ip -notmatch '^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$') { return $false }
+    $parsed = $null
+    return ([System.Net.IPAddress]::TryParse($Ip, [ref]$parsed) -and
+        $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork)
 }
 
 function Test-ValidIPv6([string]$Ip) {
-    if ([string]::IsNullOrWhiteSpace($Ip)) { return $false }
-    if ($Ip -notmatch ':' -or $Ip -eq '::' -or $Ip -match ':::' -or $Ip -notmatch '^[0-9a-fA-F:]+$') { return $false }
+    if ([string]::IsNullOrWhiteSpace($Ip) -or $Ip -eq '::' -or $Ip -match ':::' -or $Ip -notmatch '^[0-9a-fA-F:]+$') { return $false }
     $parsed = $null
-    if (-not [System.Net.IPAddress]::TryParse($Ip, [ref]$parsed)) { return $false }
-    return ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6)
+    return ([System.Net.IPAddress]::TryParse($Ip, [ref]$parsed) -and
+        $parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6)
 }
 
 function Test-ValidServers([string[]]$Servers) {
@@ -163,15 +160,15 @@ function Apply-AdapterDns([int]$InterfaceIndex, [string[]]$Servers) {
     Clear-DnsClientCache -ErrorAction SilentlyContinue
 }
 
-function Test-DnsLookup {
+function Test-DnsLookup([int]$Attempts = 3) {
     if ($script:NoVerify) { return $true }
     $delays = @(200, 500)
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
         try {
             $res = Resolve-DnsName -Name $TestDomain -DnsOnly -ErrorAction Stop
             if ($res) { return $true }
         } catch {}
-        if ($attempt -lt 3) { Start-Sleep -Milliseconds $delays[$attempt - 1] }
+        if ($attempt -lt $Attempts) { Start-Sleep -Milliseconds $delays[$attempt - 1] }
     }
     return $false
 }
@@ -182,10 +179,17 @@ function Invoke-ApplyAndVerify([string[]]$Servers) {
 
     $prevState = Read-State
     $hadState = ($null -ne $prevState)
-    $targetIdx = if ($hadState) { [int]$prevState.interface_index } else { [int]$adapter.ifIndex }
-    $targetAlias = if ($hadState) { [string]$prevState.interface_alias } else { [string]$adapter.Name }
+    $adapterChanged = ($hadState -and ([int]$prevState.interface_index -ne [int]$adapter.ifIndex))
+    $targetIdx = [int]$adapter.ifIndex
+    $targetAlias = [string]$adapter.Name
 
-    if ($hadState) {
+    if ($adapterChanged) {
+        try {
+            Restore-AdapterDns -InterfaceIndex ([int]$prevState.interface_index) -PriorIpv4 $prevState.prior_ipv4 -PriorIpv6 $prevState.prior_ipv6
+        } catch {}
+    }
+
+    if ($hadState -and -not $adapterChanged) {
         $priorV4 = $prevState.prior_ipv4
         $priorV6 = $prevState.prior_ipv6
         $prevApplied = @($prevState.applied_servers)
@@ -196,15 +200,18 @@ function Invoke-ApplyAndVerify([string[]]$Servers) {
         $prevApplied = @()
     }
 
+    $rollbackCtx = @{ StateWritten = $false }
     $rollback = {
         try {
-            if ($hadState -and $prevApplied.Count -gt 0) {
+            if ($hadState -and -not $adapterChanged -and $prevApplied.Count -gt 0) {
                 Apply-AdapterDns -InterfaceIndex $targetIdx -Servers $prevApplied
+                if ($rollbackCtx.StateWritten) { Write-JsonAtomic -Path $StateFile -Object $prevState }
             } else {
                 Restore-AdapterDns -InterfaceIndex $targetIdx -PriorIpv4 $priorV4 -PriorIpv6 $priorV6
+                if ($rollbackCtx.StateWritten) { Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue }
             }
         } catch {}
-    }
+    }.GetNewClosure()
 
     try {
         Apply-AdapterDns -InterfaceIndex $targetIdx -Servers $Servers
@@ -228,11 +235,12 @@ function Invoke-ApplyAndVerify([string[]]$Servers) {
     }
     try {
         Write-JsonAtomic -Path $StateFile -Object $newState
+        $rollbackCtx.StateWritten = $true
     } catch {
         & $rollback
         Fail "Failed to write state file: $StateFile" $EXIT_ABORT
     }
-    return $targetAlias
+    return @{ Alias = $targetAlias; Rollback = $rollback }
 }
 
 function Cmd-On([string[]]$CmdArgs) {
@@ -242,8 +250,8 @@ function Cmd-On([string[]]$CmdArgs) {
     }
     $saved = Read-SavedServers
     $target = if ($saved.Count -gt 0) { $saved } else { $Presets['cloudflare'] }
-    $alias = Invoke-ApplyAndVerify -Servers $target
-    Write-Output "Custom DNS enabled: $($target -join ' ') (adapter: $alias, backend: $ManagerName)."
+    $res = Invoke-ApplyAndVerify -Servers $target
+    Write-Output "Custom DNS enabled: $($target -join ' ') (adapter: $($res.Alias), backend: $ManagerName)."
 }
 
 function Cmd-Off([string[]]$CmdArgs) {
@@ -282,15 +290,17 @@ function Cmd-Set([string[]]$CmdArgs) {
     }
 
     $msg = "Saved DNS servers: $($servers -join ' ') (run dns-on to activate)."
+    $applyRes = $null
     $st = Read-State
     if ($st) {
-        $alias = Invoke-ApplyAndVerify -Servers $servers
-        $msg = "Saved and applied DNS servers: $($servers -join ' ') (adapter: $alias, backend: $ManagerName)."
+        $applyRes = Invoke-ApplyAndVerify -Servers $servers
+        $msg = "Saved and applied DNS servers: $($servers -join ' ') (adapter: $($applyRes.Alias), backend: $ManagerName)."
     }
 
     try {
         Write-JsonAtomic -Path $ConfigFile -Object @{ servers = @($servers) }
     } catch {
+        if ($applyRes -and $applyRes.Rollback) { & $applyRes.Rollback }
         Fail "Failed to write config file: $ConfigFile" $EXIT_ABORT
     }
     Write-Output $msg
@@ -312,9 +322,12 @@ function Cmd-Status([string[]]$CmdArgs) {
         }
     }
     $serversStr = if ($activeList.Count -gt 0) { $activeList -join ' ' } else { 'none' }
-    $lookupStr = if (Test-DnsLookup) { 'ok' } else { 'failed' }
+    $savedList = Read-SavedServers
+    $savedStr = if ($savedList.Count -gt 0) { $savedList -join ' ' } else { 'none' }
+    $lookupStr = if (Test-DnsLookup -Attempts 1) { 'ok' } else { 'failed' }
     Write-Output "Custom DNS : $stateStr"
     Write-Output "Servers    : $serversStr"
+    Write-Output "Saved      : $savedStr"
     Write-Output "Manager    : $mgr"
     Write-Output "Lookup     : $lookupStr"
 }
@@ -349,14 +362,23 @@ function Invoke-Elevated([string[]]$ForwardArgs) {
     $outFile = Join-Path $env:TEMP "dnsctl-out-$id.txt"
     $errFile = Join-Path $env:TEMP "dnsctl-err-$id.txt"
     $codeFile = Join-Path $env:TEMP "dnsctl-code-$id.txt"
+    $outQ = $outFile -replace "'", "''"
+    $errQ = $errFile -replace "'", "''"
+    $codeQ = $codeFile -replace "'", "''"
     $argStr = ($ForwardArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
-    $inner = "& '$($PSCommandPath -replace "'", "''")' $argStr > '$outFile' 2> '$errFile'; `$LASTEXITCODE | Out-File -FilePath '$codeFile' -Encoding ascii"
+    $inner = "& '$($PSCommandPath -replace "'", "''")' $argStr > '$outQ' 2> '$errQ'; `$LASTEXITCODE | Out-File -FilePath '$codeQ' -Encoding ascii"
     $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($inner))
     try {
         $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -Verb RunAs -Wait -PassThru -WindowStyle Hidden
         if (Test-Path $outFile) { Get-Content -Path $outFile | ForEach-Object { Write-Output $_ } }
         if (Test-Path $errFile) { Get-Content -Path $errFile | ForEach-Object { [Console]::Error.WriteLine($_) } }
-        $exitCode = if (Test-Path $codeFile) { [int](Get-Content -Path $codeFile -Raw).Trim() } else { $proc.ExitCode }
+        $exitCode = $proc.ExitCode
+        if (Test-Path $codeFile) {
+            $parsedCode = 0
+            if ([int]::TryParse((Get-Content -Path $codeFile -Raw).Trim(), [ref]$parsedCode)) {
+                $exitCode = $parsedCode
+            }
+        }
         exit $exitCode
     } catch {
         Fail 'Administrator privileges required (UAC cancelled or unavailable).' $EXIT_NOADMIN

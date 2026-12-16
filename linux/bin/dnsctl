@@ -14,8 +14,6 @@ RESOLVED_STATE="${ROOT}/run/dnsctl.resolved.state"
 RESOLVCONF_IFACE="dnsctl"
 TEST_DOMAIN="${DNSCTL_TEST_DOMAIN:-example.com}"
 NO_VERIFY=0
-_CACHED_RC_SET=0
-_CACHED_RC_OUT=""
 
 # Distinct exit codes per error category.
 EXIT_USAGE=1
@@ -80,19 +78,21 @@ is_valid_ipv4() {
 }
 
 is_valid_ipv6() {
-    local ip="$1" count=0 seg no_dd v4_part=""
+    local ip="$1" count=0 seg
     local -a segs=()
-    [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:.]+$ && "$ip" != *:::* && "$ip" != "::" ]] || return 1
+    [[ "$ip" == *:* && "$ip" != *:::* && "$ip" != "::" ]] || return 1
     if [[ "$ip" == *.* ]]; then
-        v4_part="${ip##*:}"
-        is_valid_ipv4 "$v4_part" || return 1
+        is_valid_ipv4 "${ip##*:}" || return 1
         ip="${ip%:*}:0:0"
     fi
     [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
-    no_dd="${ip/::/:}"
+    local no_dd="${ip/::/:}"
     [[ "$no_dd" != *::* ]] || return 1
-    [[ "$ip" != *::* && ( "$ip" == :* || "$ip" == *: ) ]] && return 1
-    [[ "$ip" == *::* && ( "$ip" == :[^:]* || "$ip" == *[^:]: ) ]] && return 1
+    if [[ "$ip" == *::* ]]; then
+        [[ "$ip" != :[^:]* && "$ip" != *[^:]: ]] || return 1
+    else
+        [[ "$ip" != :* && "$ip" != *: ]] || return 1
+    fi
     IFS=: read -ra segs <<< "$no_dd"
     for seg in "${segs[@]}"; do
         [ -z "$seg" ] && continue
@@ -174,15 +174,17 @@ detect_backend() {
     return 1
 }
 
-read_resolvconf_cached() {
-    if [ "$_CACHED_RC_SET" -eq 0 ]; then
-        _CACHED_RC_OUT="$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)"
-        if [ -z "$_CACHED_RC_OUT" ] && [ -r "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ]; then
-            _CACHED_RC_OUT="$(cat "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" 2>/dev/null || true)"
+read_kv() {
+    local file="$1" key="$2" line
+    [ -r "$file" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="$(trim "$line")"
+        if [[ "$line" == "${key}="* ]]; then
+            printf '%s' "${line#*=}"
+            return 0
         fi
-        _CACHED_RC_SET=1
-    fi
-    printf '%s' "$_CACHED_RC_OUT"
+    done < "$file"
+    return 1
 }
 
 resolved_default_iface() {
@@ -196,7 +198,7 @@ resolved_default_iface() {
 
 backend_status() {
     case "$BACKEND" in
-        openresolv) [ -n "$(read_resolvconf_cached)" ] || [ -f "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ] ;;
+        openresolv) [ -n "$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)" ] || [ -f "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ] ;;
         NetworkManager) [ -f "$NM_DROPIN" ] ;;
         systemd-resolved) [ -f "$RESOLVED_STATE" ] ;;
         *) return 1 ;;
@@ -205,29 +207,23 @@ backend_status() {
 
 # Read dnsctl's currently active servers from the backend for exact rollback.
 backend_active_servers() {
-    local out="" line
+    local out="" val=""
     case "$BACKEND" in
         openresolv)
-            out="$(read_resolvconf_cached)"
+            out="$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)"
+            if [ -z "$out" ] && [ -r "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ]; then
+                out="$(cat "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" 2>/dev/null || true)"
+            fi
             printf '%s\n' "$out" | parse_nameservers ;;
         NetworkManager)
-            [ -r "$NM_DROPIN" ] || return 0
-            while IFS= read -r line || [ -n "$line" ]; do
-                line="$(trim "$line")"
-                if [[ "$line" =~ ^servers=(.+)$ ]]; then printf '%s' "${BASH_REMATCH[1]//,/ }"; return 0; fi
-            done < "$NM_DROPIN" ;;
+            val="$(read_kv "$NM_DROPIN" "servers" || true)"
+            [ -n "$val" ] && printf '%s' "${val//,/ }" ;;
         systemd-resolved)
-            [ -r "$RESOLVED_STATE" ] || return 0
-            while IFS= read -r line || [ -n "$line" ]; do
-                line="$(trim "$line")"
-                if [[ "$line" =~ ^SERVERS=(.+)$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; return 0; fi
-            done < "$RESOLVED_STATE" ;;
+            read_kv "$RESOLVED_STATE" "SERVERS" || true ;;
     esac
 }
 
 backend_apply() {
-    _CACHED_RC_SET=0
-    _CACHED_RC_OUT=""
     case "$BACKEND" in
         openresolv) printf 'nameserver %s\n' "$@" | resolvconf -m 0 -x -a "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
         NetworkManager)
@@ -236,23 +232,20 @@ backend_apply() {
             write_atomic "$NM_DROPIN" "$(printf '# Managed by dnsctl; do not edit manually.\n[global-dns-domain-*]\nservers=%s\n' "$csv")" || return 1
             nmcli general reload conf >/dev/null 2>&1 ;;
         systemd-resolved)
-            local iface="" line
-            if [ -r "$RESOLVED_STATE" ]; then
-                while IFS= read -r line || [ -n "$line" ]; do
-                    [[ "$line" =~ ^INTERFACE=(.+)$ ]] && { iface="${BASH_REMATCH[1]}"; break; }
-                done < "$RESOLVED_STATE"
-            fi
+            local iface=""
+            iface="$(read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
             [ -z "$iface" ] && iface="$(resolved_default_iface)"
             [ -n "$iface" ] || return 1
             resolvectl dns "$iface" "$@" >/dev/null 2>&1 || return 1
-            write_atomic "$RESOLVED_STATE" "$(printf 'INTERFACE=%s\nSERVERS=%s\n' "$iface" "$*")" || return 1 ;;
+            if ! write_atomic "$RESOLVED_STATE" "$(printf 'INTERFACE=%s\nSERVERS=%s\n' "$iface" "$*")"; then
+                [ -f "$RESOLVED_STATE" ] || resolvectl revert "$iface" >/dev/null 2>&1 || true
+                return 1
+            fi ;;
         *) return 1 ;;
     esac
 }
 
 backend_remove() {
-    _CACHED_RC_SET=0
-    _CACHED_RC_OUT=""
     case "$BACKEND" in
         openresolv) ! backend_status || resolvconf -d "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
         NetworkManager)
@@ -262,10 +255,8 @@ backend_remove() {
             fi ;;
         systemd-resolved)
             if [ -f "$RESOLVED_STATE" ]; then
-                local iface="" line
-                while IFS= read -r line || [ -n "$line" ]; do
-                    [[ "$line" =~ ^INTERFACE=(.+)$ ]] && { iface="${BASH_REMATCH[1]}"; break; }
-                done < "$RESOLVED_STATE"
+                local iface=""
+                iface="$(read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
                 [ -n "$iface" ] && { resolvectl revert "$iface" >/dev/null 2>&1 || return 1; }
                 rm -f "$RESOLVED_STATE"
             fi ;;
@@ -393,11 +384,12 @@ cmd_status() {
     [ $# -eq 0 ] || die "Unknown option for dns-status: $1 (Usage: dns-status [-h|--help])" "$EXIT_USAGE"
     local state="off" active="" lookup_line="failed"
     if detect_backend && backend_status; then state="on"; fi
+    read_conf
     [ -r "$RESOLV_CONF" ] && active="$(parse_nameservers < "$RESOLV_CONF")"
     [ -z "$active" ] && [ "$state" = "on" ] && active="$(backend_active_servers || true)"
     if timeout 3 getent hosts "$TEST_DOMAIN" >/dev/null 2>&1; then lookup_line="ok"; fi
-    printf 'Custom DNS : %s\nServers    : %s\nManager    : %s\nLookup     : %s\n' \
-        "$state" "${active:-none}" "$BACKEND" "$lookup_line"
+    printf 'Custom DNS : %s\nServers    : %s\nSaved      : %s\nManager    : %s\nLookup     : %s\n' \
+        "$state" "${active:-none}" "${CFG_SERVERS:-none}" "$BACKEND" "$lookup_line"
 }
 
 acquire_lock() {

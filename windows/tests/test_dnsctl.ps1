@@ -76,13 +76,15 @@ exit `$LASTEXITCODE
     $d4 = Join-Path $TmpBase 't4'
     $r = Invoke-DnsctlMock @('set', 'google') $d4
     Assert-Eq $r.Code 0 'dns-set google exits 0'
+    Assert-Eq (Test-Path (Join-Path $d4 'state.json')) $false 'dns-set when off does not activate DNS'
     $r = Invoke-DnsctlMock @('on') $d4
     Assert-Eq $r.Code 0 'dns-on exits 0'
     Assert-Eq (Test-Path (Join-Path $d4 'state.json')) $true 'state.json created on dns-on'
 
     $r = Invoke-DnsctlMock @('status') $d4
     Assert-Eq $r.Code 0 'dns-status exits 0'
-    Assert-Eq ($r.Output -split "`n").Count 4 'dns-status outputs 4 lines'
+    Assert-Eq ($r.Output -split "`n").Count 5 'dns-status outputs 5 lines'
+    Assert-Eq ($r.Output -match 'Saved\s+:\s+8\.8\.8\.8 8\.8\.4\.4') $true 'dns-status displays saved servers'
 
     $r = Invoke-DnsctlMock @('off') $d4
     Assert-Eq $r.Code 0 'dns-off exits 0'
@@ -137,6 +139,78 @@ Write-Output (`$script:Log -join '|')
     & (Join-Path $RepoDir 'windows\install.ps1') | Out-Null
     Assert-Eq (Test-Path (Join-Path $instDir 'bin\dns-on.cmd')) $true 'install.ps1 generates dns-on.cmd'
     Assert-Eq (Test-Path (Join-Path $instDir 'bin\dns-status.cmd')) $true 'install.ps1 generates dns-status.cmd'
+
+    # 9. Cmd-Set config write failure rolls back adapter DNS and state.json
+    $d9 = Join-Path $TmpBase 't9'
+    $null = Invoke-DnsctlMock @('set', '1.1.1.1') $d9
+    $null = Invoke-DnsctlMock @('on') $d9
+    $cfgRollbackScript = @"
+`$env:DNSCTL_DATA_DIR = '$d9'
+`$env:DNSCTL_SKIP_ELEVATION = '1'
+`$script:MockLog = @()
+function Get-NetRoute { param(`$DestinationPrefix, `$ErrorAction) @([PSCustomObject]@{ ifIndex = 12; RouteMetric = 0; InterfaceMetric = 25 }) }
+function Get-NetAdapter { param(`$ErrorAction) @([PSCustomObject]@{ ifIndex = 12; Name = 'Wi-Fi'; Status = 'Up'; InterfaceGuid = '{00000000-0000-0000-0000-000000000012}' }) }
+function Get-ItemProperty { param(`$Path, `$Name, `$ErrorAction) `$null }
+function Get-DnsClientServerAddress { param(`$InterfaceIndex, `$AddressFamily, `$ErrorAction) @([PSCustomObject]@{ ServerAddresses = @('192.168.1.1') }) }
+function Set-DnsClientServerAddress { param(`$InterfaceIndex, `$ServerAddresses, [switch]`$ResetServerAddresses, `$ErrorAction)
+    if (`$ServerAddresses) { `$script:MockLog += ('SET:' + (`$ServerAddresses -join ',')) }
+}
+function Clear-DnsClientCache { param(`$ErrorAction) }
+function Resolve-DnsName { param(`$Name, [switch]`$DnsOnly, `$ErrorAction) @([PSCustomObject]@{ IPAddress = '93.184.216.34' }) }
+. '$ScriptPath' --help | Out-Null
+function Write-JsonAtomic([string]`$Path, `$Object) {
+    if (`$Path -like '*config.json') { throw 'Simulated config write failure' }
+    `$dir = Split-Path -Parent `$Path
+    if (-not (Test-Path `$dir)) { New-Item -ItemType Directory -Path `$dir -Force | Out-Null }
+    (`$Object | ConvertTo-Json -Depth 5) | Set-Content -Path `$Path -Encoding UTF8
+}
+try { Cmd-Set @('8.8.8.8') } catch {}
+Write-Output (`$script:MockLog -join '|')
+"@
+    $rbOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $cfgRollbackScript 2>&1 | Out-String).Trim()
+    Assert-Eq ($rbOut -like '*SET:8.8.8.8*SET:1.1.1.1*') $true 'Cmd-Set config write failure rolls back adapter DNS to 1.1.1.1'
+
+    # 10. Default-route adapter change restores old adapter before applying to new one
+    $d10 = Join-Path $TmpBase 't10'
+    $null = Invoke-DnsctlMock @('on') $d10
+    $switchScript = @"
+`$env:DNSCTL_DATA_DIR = '$d10'
+`$env:DNSCTL_SKIP_ELEVATION = '1'
+`$script:SwitchLog = @()
+function Get-NetRoute { param(`$DestinationPrefix, `$ErrorAction) @([PSCustomObject]@{ ifIndex = 24; RouteMetric = 0; InterfaceMetric = 10 }) }
+function Get-NetAdapter { param(`$ErrorAction) @([PSCustomObject]@{ ifIndex = 24; Name = 'Ethernet'; Status = 'Up'; InterfaceGuid = '{00000000-0000-0000-0000-000000000024}' }) }
+function Get-ItemProperty { param(`$Path, `$Name, `$ErrorAction) `$null }
+function Get-DnsClientServerAddress { param(`$InterfaceIndex, `$AddressFamily, `$ErrorAction) @([PSCustomObject]@{ ServerAddresses = @('192.168.1.1') }) }
+function Set-DnsClientServerAddress { param(`$InterfaceIndex, `$ServerAddresses, [switch]`$ResetServerAddresses, `$ErrorAction)
+    if (`$ResetServerAddresses) { `$script:SwitchLog += "RESET:`$InterfaceIndex" }
+    else { `$script:SwitchLog += "SET:`$InterfaceIndex:" + (`$ServerAddresses -join ',') }
+}
+function Clear-DnsClientCache { param(`$ErrorAction) }
+function Resolve-DnsName { param(`$Name, [switch]`$DnsOnly, `$ErrorAction) @([PSCustomObject]@{ IPAddress = '93.184.216.34' }) }
+& '$ScriptPath' on | Out-Null
+Write-Output (`$script:SwitchLog -join '|')
+"@
+    $swOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $switchScript 2>&1 | Out-String).Trim()
+    Assert-Eq ($swOut -like 'RESET:12*SET:24:1.1.1.1,1.0.0.1*') $true 'adapter change restores old adapter 12 before applying to 24'
+
+    # 11. Cmd-Status performs single DNS lookup attempt when failing
+    $d11 = Join-Path $TmpBase 't11'
+    $statusLookupScript = @"
+`$env:DNSCTL_DATA_DIR = '$d11'
+`$env:DNSCTL_SKIP_ELEVATION = '1'
+`$script:LookupCalls = 0
+function Get-NetRoute { param(`$DestinationPrefix, `$ErrorAction) @([PSCustomObject]@{ ifIndex = 12; RouteMetric = 0; InterfaceMetric = 25 }) }
+function Get-NetAdapter { param(`$ErrorAction) @([PSCustomObject]@{ ifIndex = 12; Name = 'Wi-Fi'; Status = 'Up'; InterfaceGuid = '{00000000-0000-0000-0000-000000000012}' }) }
+function Get-DnsClientServerAddress { param(`$InterfaceIndex, `$AddressFamily, `$ErrorAction) @([PSCustomObject]@{ ServerAddresses = @('192.168.1.1') }) }
+function Resolve-DnsName { param(`$Name, [switch]`$DnsOnly, `$ErrorAction)
+    `$script:LookupCalls++
+    throw 'Simulated lookup failure'
+}
+& '$ScriptPath' status | Out-Null
+Write-Output `$script:LookupCalls
+"@
+    $lookupCount = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $statusLookupScript 2>&1 | Out-String).Trim()
+    Assert-Eq $lookupCount '1' 'Cmd-Status makes only 1 DNS lookup attempt'
 
     Write-Output "`nResults: $Pass passed, $Fail failed"
     if ($Fail -gt 0) { exit 1 }

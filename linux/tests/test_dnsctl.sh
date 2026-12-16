@@ -314,23 +314,29 @@ test_status_unprivileged() {
     rm -f "$tdir/bin/id"
     out="$(run_in_env "$tdir" dns-status)"
     lines="$(printf '%s\n' "$out" | wc -l)"
-    assert_eq "$lines" "4" "dns-status outputs 4 lines"
+    assert_eq "$lines" "5" "dns-status outputs 5 lines"
     assert_contains "$out" "Custom DNS : off" "unprivileged dns-status reports off"
+    assert_contains "$out" "Saved      : none" "unprivileged dns-status reports Saved none"
     assert_contains "$out" "Lookup     : ok" "unprivileged dns-status reports lookup ok"
 
-    # Restore mock id to enable custom DNS, then re-check unprivileged dns-status
+    # Restore mock id to test dns-set while off and enable custom DNS
     cat > "$tdir/bin/id" <<'EOF'
 #!/usr/bin/env bash
 [ "${1:-}" = "-u" ] && { echo 0; exit 0; }
 exec /usr/bin/id "$@"
 EOF
     chmod +x "$tdir/bin/id"
+    run_in_env "$tdir" dns-set 9.9.9.9 >/dev/null
+    out="$(run_in_env "$tdir" dns-status)"
+    assert_contains "$out" "Custom DNS : off" "dns-set when off keeps Custom DNS off"
+    assert_contains "$out" "Saved      : 9.9.9.9" "dns-status shows saved server 9.9.9.9 when off"
+    run_in_env "$tdir" dns-set cloudflare >/dev/null
     run_in_env "$tdir" dns-on >/dev/null
 
     rm -f "$tdir/bin/id"
     out="$(run_in_env "$tdir" dns-status)"
     lines="$(printf '%s\n' "$out" | wc -l)"
-    assert_eq "$lines" "4" "dns-status outputs 4 lines when on"
+    assert_eq "$lines" "5" "dns-status outputs 5 lines when on"
     assert_contains "$out" "Custom DNS : on" "unprivileged dns-status reports on"
     assert_contains "$out" "1.1.1.1" "unprivileged dns-status shows active custom server"
 }
@@ -414,6 +420,12 @@ test_install_uninstall() {
     HOME="$tdir/home" DNSCTL_ROOT="$tdir/root" PATH="$tdir/bin:/usr/bin:/bin" bash "$REPO_DIR/uninstall.sh" >/dev/null
     assert_eq "$([ ! -f "$tdir/root/run/resolvconf/interfaces/dnsctl" ] && echo off)" "off" "uninstall.sh runs dns-off first"
     assert_eq "$([ ! -e "$tdir/home/.local/bin/dnsctl" ] && [ ! -e "$tdir/home/.local/bin/dns-on" ] && [ ! -e "$tdir/root/etc/dnsctl.conf" ] && [ ! -e "$tdir/root/run/dnsctl.lock" ] && [ ! -e "$tdir/root/run/dnsctl.resolved.state" ] && echo clean)" "clean" "uninstall.sh removes installed, config, and runtime files"
+
+    # Leftover NM drop-in is removed even if dns-off is missing/fails
+    mkdir -p "$tdir/root/etc/NetworkManager/conf.d"
+    touch "$tdir/root/etc/NetworkManager/conf.d/99-dnsctl.conf"
+    HOME="$tdir/home" DNSCTL_ROOT="$tdir/root" PATH="/usr/bin:/bin" bash "$REPO_DIR/uninstall.sh" >/dev/null
+    assert_eq "$([ ! -e "$tdir/root/etc/NetworkManager/conf.d/99-dnsctl.conf" ] && echo removed)" "removed" "uninstall.sh removes leftover NM drop-in even when dns-off is absent"
 }
 
 test_hardening_and_optimizations() {
@@ -470,6 +482,13 @@ EOF
     assert_contains "$out" "Manager    : systemd-resolved" "dns-status reports systemd-resolved"
     MOCK_NM_STATE=stopped run_in_env "$tdir" dns-off >/dev/null
     assert_eq "$([ ! -f "$tdir/root/run/dnsctl.resolved.state" ] && echo off)" "off" "systemd-resolved dns-off cleans state"
+
+    # 5b. systemd-resolved state write failure still reverts interface via resolvectl revert
+    chmod 0555 "$tdir/root/run"
+    rc=0; MOCK_NM_STATE=stopped run_in_env "$tdir" dns-on 2>/dev/null || rc=$?
+    chmod 0755 "$tdir/root/run"
+    assert_eq "$rc" "7" "systemd-resolved state write failure exits 7"
+    assert_eq "$([ ! -f "$tdir/root/run/mock_resolvectl_dns" ] && echo reverted)" "reverted" "systemd-resolved state write failure reverts interface"
 
     # 6. Progressive backoff timing (< 4s on lookup failure with real sleep)
     local t0 t1 elapsed

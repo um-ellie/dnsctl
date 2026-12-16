@@ -27,11 +27,10 @@ if ($IsLocal) {
     Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/windows/wrappers/dnsctl.cmd" -OutFile (Join-Path $BinDir 'dnsctl.cmd')
 }
 
-$TemplateContent = Get-Content -Path (Join-Path $BinDir 'dnsctl.cmd') -Raw
 foreach ($name in $Wrappers.Keys) {
     $sub = $Wrappers[$name]
     if ($sub -ne '') {
-        $content = $TemplateContent -replace 'dnsctl\.ps1" %\*', "dnsctl.ps1`" $sub %*"
+        $content = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0dnsctl.ps1`" $sub %*`r`nexit /b %ERRORLEVEL%"
         Set-Content -Path (Join-Path $BinDir $name) -Value $content -Encoding ascii -NoNewline
     }
 }

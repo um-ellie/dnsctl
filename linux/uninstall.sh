@@ -7,6 +7,7 @@ BIN_DIR="${DNSCTL_BIN_DIR:-${HOME}/.local/bin}"
 CONF_FILE="${ROOT}/etc/dnsctl.conf"
 LOCK_FILE="${ROOT}/run/dnsctl.lock"
 RESOLVED_STATE="${ROOT}/run/dnsctl.resolved.state"
+NM_DROPIN="${ROOT}/etc/NetworkManager/conf.d/99-dnsctl.conf"
 
 remove_privileged_file() {
     local target="$1"
@@ -29,5 +30,6 @@ rm -f "$BIN_DIR/dnsctl" "$BIN_DIR/dns-on" "$BIN_DIR/dns-off" "$BIN_DIR/dns-set" 
 remove_privileged_file "$CONF_FILE"
 remove_privileged_file "$LOCK_FILE"
 remove_privileged_file "$RESOLVED_STATE"
+remove_privileged_file "$NM_DROPIN"
 
 printf 'Uninstalled dnsctl and restored default DNS.\n'
