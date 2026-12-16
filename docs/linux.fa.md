@@ -15,7 +15,7 @@
 | `install` | اسکریپت نصب یکپارچه: در لینوکس یا `linux/install.sh` محلی را اجرا می‌کند یا با `curl` فایل‌های `linux/install.sh` و `linux/bin/dnsctl` را در پوشه موقت (`mktemp -d`) دانلود، اجرا و سپس پاک می‌کند. |
 | `linux/install.sh` | فایل `dnsctl` را با سطح دسترسی `0755` در `~/.local/bin` (یا `$DNSCTL_BIN_DIR`) نصب کرده و symlinkهای `dns-on`، `dns-off`، `dns-set` و `dns-status` را می‌سازد. |
 | `linux/bin/dnsctl` | اسکریپت اصلی Bash (`set -euo pipefail`). دستور را از روی نام فایل فراخوانی‌شده (`basename "$0"`) یا آرگومان اول تشخیص می‌دهد. |
-| `linux/uninstall.sh` | وضعیت را با `dns-status` چک می‌کند؛ اگر فعال باشد `dns-off` را اجرا می‌کند، فایل‌ها و symlinkها را از `$BIN_DIR` پاک می‌کند و `/etc/dnsctl.conf` را حذف می‌کند (در صورت نیاز با `sudo`). |
+| `linux/uninstall.sh` | وضعیت را با `dns-status` چک می‌کند؛ اگر فعال باشد `dns-off` را اجرا می‌کند، فایل‌ها و symlinkها را از `$BIN_DIR` پاک می‌کند و `/etc/dnsctl.conf`، `/run/dnsctl.lock` و `/run/dnsctl.resolved.state` را حذف می‌کند (در صورت نیاز با `sudo`). |
 
 <div dir="rtl">
 
@@ -83,7 +83,7 @@
 | `~/.local/bin/dnsctl` | Create / Overwrite (`0755`) / Delete | اسکریپت اجرایی اصلی | ایجاد در نصب؛ حذف در `uninstall.sh` |
 | `~/.local/bin/dns-on`, `dns-off`, `dns-set`, `dns-status` | Create / Overwrite (symlink) / Delete | میانبرهای دستور | ایجاد در نصب؛ حذف در `uninstall.sh` |
 | `/tmp/tmp.*` (`mktemp -d`) | Create / Delete | پوشه موقت دانلود در نصب از طریق `curl` | نصب ریموت؛ حذف خودکار در خروج اسکریپت |
-| `/run/dnsctl.lock` | Create (`0600`) / Lock | جلوگیری از اجرای هم‌زمان دستورات | در هر دستور تغییردهنده؛ توسط `uninstall.sh` پاک نمی‌شود (در ریبوت پاک می‌شود) |
+| `/run/dnsctl.lock` | Create (`0600`) / Lock / Delete | جلوگیری از اجرای هم‌زمان دستورات | در هر دستور تغییردهنده؛ در `uninstall.sh` پاک می‌شود |
 | `/etc/dnsctl.conf` | Create / Read / Overwrite (`0644`) / Delete | ذخیره `SERVERS="..."` | نوشتن در `dns-set`؛ خواندن در `dns-on`؛ حذف در `uninstall.sh` |
 | `/etc/dnsctl.conf.<XXXXXX>` | Create (`0644`) / Rename / Delete | فایل موقت نوشتن اتمی | هنگام `write_atomic`؛ جایگزین یا پاک می‌شود |
 | `/etc/NetworkManager/conf.d/99-dnsctl.conf` | Create / Read / Overwrite (`0644`) / Delete | فایل تنظیمات NetworkManager | ایجاد در `dns-on`/`dns-set`؛ حذف در `dns-off` یا rollback |

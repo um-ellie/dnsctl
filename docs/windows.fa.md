@@ -103,7 +103,7 @@
 - **تغییراتی که پس از ریبوت باقی می‌مانند**:
   - تنظیمات DNS آداپتور ویندوز (اعمال‌شده با `Set-DnsClientServerAddress`) پس از ریبوت نیز باقی می‌مانند تا زمانی که `dns-off` اجرا شود.
   - فایل‌های `config.json` و `state.json` در `%ProgramData%\dnsctl` باقی می‌مانند تا پس از ری‌استارت هم بتوانید با `dns-off` به تنظیمات دقیق قبلی برگردید.
-- **نکته در حذف برنامه**: اسکریپت `windows/uninstall.ps1` با `-ErrorAction SilentlyContinue` سعی در حذف `%ProgramData%\dnsctl` دارد؛ اگر کاربر پنجره UAC را لغو کند یا دسترسی لازم نباشد، ممکن است این پوشه باقی بماند و نیاز به حذف دستی داشته باشد.
+- **نکته دسترسی در حذف برنامه**: اسکریپت `windows/uninstall.ps1` پس از اجرای `dnsctl.ps1 off` اقدام به حذف `%ProgramData%\dnsctl` می‌کند و در صورت نبود دسترسی کافی یا لغو UAC، به‌جای سکوت، هشدار واضحی در خروجی خطا نمایش می‌دهد تا پوشه را از ترمینال Administrator پاک کنید.
 - **بازگردانی دستی** (در صورت عدم امکان اجرای `dns-off`):
   ۱. از مسیر **Settings → Network & internet → <Adapter> → DNS server assignment → Edit** حالت را به **Automatic (DHCP)** یا IP قبلی برگردانید (یا در PowerShell با دسترسی Admin دستور `Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses` را اجرا کنید).
   ۲. فایل `%ProgramData%\dnsctl\state.json` را پاک کنید.

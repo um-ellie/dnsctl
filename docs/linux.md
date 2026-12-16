@@ -11,7 +11,7 @@ This document describes the exact behavior of `dnsctl` on Linux based strictly o
 | `install` | Polyglot launcher: when run on `Linux`, either runs local `linux/install.sh` or downloads `linux/install.sh` + `linux/bin/dnsctl` via `curl` into a temporary directory (`mktemp -d`), executes `install.sh`, and cleans up on exit. |
 | `linux/install.sh` | Installs `dnsctl` (`0755`) into `~/.local/bin` (or `$DNSCTL_BIN_DIR`) and creates symlinks `dns-on`, `dns-off`, `dns-set`, and `dns-status`. Prints a `PATH` hint if `$BIN_DIR` is not in `$PATH`. |
 | `linux/bin/dnsctl` | Main Bash CLI (`set -euo pipefail`). Detects command via `basename "$0"` (symlink) or first positional argument. |
-| `linux/uninstall.sh` | Checks `dns-status`; if `Custom DNS : on`, runs `dns-off`, removes binaries/symlinks from `$BIN_DIR`, and deletes `/etc/dnsctl.conf` (using `sudo` if needed). |
+| `linux/uninstall.sh` | Checks `dns-status`; if `Custom DNS : on`, runs `dns-off`, removes binaries/symlinks from `$BIN_DIR`, and deletes `/etc/dnsctl.conf`, `/run/dnsctl.lock`, and `/run/dnsctl.resolved.state` (using `sudo` if needed). |
 
 ## 2. Step-by-Step Behavior
 
@@ -71,7 +71,7 @@ This document describes the exact behavior of `dnsctl` on Linux based strictly o
 | `~/.local/bin/dnsctl` | Create / Overwrite (`0755`) / Delete | Main executable script | Created/updated on install; deleted on `uninstall.sh` |
 | `~/.local/bin/dns-on`, `dns-off`, `dns-set`, `dns-status` | Create / Overwrite (symlink) / Delete | Command shortcuts pointing to `dnsctl` | Created on install; deleted on `uninstall.sh` |
 | `/tmp/tmp.*` (`mktemp -d`) | Create / Delete | Temporary download folder for remote `install` | Remote `curl \| bash` install; deleted on script exit |
-| `/run/dnsctl.lock` | Create (`0600`) / Lock | Prevents concurrent `dns-on`/`dns-off`/`dns-set` execution | Every mutating command; not deleted by `uninstall.sh` (cleared on reboot) |
+| `/run/dnsctl.lock` | Create (`0600`) / Lock / Delete | Prevents concurrent `dns-on`/`dns-off`/`dns-set` execution | Every mutating command; deleted by `uninstall.sh` |
 | `/etc/dnsctl.conf` | Create / Read / Overwrite (`0644`) / Delete | Persists `SERVERS="..."` configuration | Written on `dns-set`; read on `dns-on`; deleted on `uninstall.sh` |
 | `/etc/dnsctl.conf.<XXXXXX>` | Create (`0644`) / Rename / Delete | Atomic write staging temp file | During `write_atomic`; renamed to target or cleaned on exit/signal |
 | `/etc/NetworkManager/conf.d/99-dnsctl.conf` | Create / Read / Overwrite (`0644`) / Delete | NetworkManager `[global-dns-domain-*]` drop-in | Created/updated on `dns-on`/`dns-set` (NM); deleted on `dns-off` or rollback |

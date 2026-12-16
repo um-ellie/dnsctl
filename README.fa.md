@@ -8,7 +8,7 @@
 
 </div>
 
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2011-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2011-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![License](https://img.shields.io/badge/license-MIT-green)
 
 <div dir="rtl">
 
@@ -93,6 +93,6 @@ dns-off              # disable custom DNS and restore original system DNS
 
 ## مجوز (License)
 
-در حال حاضر هیچ فایل `LICENSE` در ریشه مخزن وجود ندارد.
+تحت مجوز [MIT License](LICENSE) منتشر شده است.
 
 </div>

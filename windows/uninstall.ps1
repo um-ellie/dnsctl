@@ -23,7 +23,11 @@ if (Test-Path $InstallDir) {
     Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 if (Test-Path $DataDir) {
-    Remove-Item -Path $DataDir -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        Remove-Item -Path $DataDir -Recurse -Force -ErrorAction Stop
+    } catch {
+        [Console]::Error.WriteLine("Warning: Could not remove $DataDir ($($_.Exception.Message)). Remove it manually from an elevated Administrator terminal.")
+    }
 }
 
 Write-Output 'Uninstalled dnsctl and restored default DNS.'

@@ -410,9 +410,10 @@ test_install_uninstall() {
     HOME="$tdir/home" DNSCTL_ROOT="$tdir/root" PATH="$tdir/bin:/usr/bin:/bin" "$tdir/home/.local/bin/dns-on" >/dev/null
     assert_eq "$([ -f "$tdir/root/run/resolvconf/interfaces/dnsctl" ] && echo on)" "on" "installed dns-on activates DNS"
 
+    touch "$tdir/root/run/dnsctl.resolved.state"
     HOME="$tdir/home" DNSCTL_ROOT="$tdir/root" PATH="$tdir/bin:/usr/bin:/bin" bash "$REPO_DIR/uninstall.sh" >/dev/null
     assert_eq "$([ ! -f "$tdir/root/run/resolvconf/interfaces/dnsctl" ] && echo off)" "off" "uninstall.sh runs dns-off first"
-    assert_eq "$([ ! -e "$tdir/home/.local/bin/dnsctl" ] && [ ! -e "$tdir/home/.local/bin/dns-on" ] && [ ! -e "$tdir/root/etc/dnsctl.conf" ] && echo clean)" "clean" "uninstall.sh removes installed files"
+    assert_eq "$([ ! -e "$tdir/home/.local/bin/dnsctl" ] && [ ! -e "$tdir/home/.local/bin/dns-on" ] && [ ! -e "$tdir/root/etc/dnsctl.conf" ] && [ ! -e "$tdir/root/run/dnsctl.lock" ] && [ ! -e "$tdir/root/run/dnsctl.resolved.state" ] && echo clean)" "clean" "uninstall.sh removes installed, config, and runtime files"
 }
 
 test_hardening_and_optimizations() {

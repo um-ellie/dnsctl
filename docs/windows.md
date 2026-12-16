@@ -90,7 +90,7 @@ This document describes the exact behavior of `dnsctl` on Windows 11 based stric
 - **DOES persist across reboot**:
   - Windows adapter DNS settings applied by `Set-DnsClientServerAddress` persist across reboots until `dns-off` is run.
   - `%ProgramData%\dnsctl\config.json` and `state.json` persist across reboots so `dns-off` can still restore your exact prior state after a restart.
-- **Uninstall edge case**: `windows/uninstall.ps1` attempts to run `dnsctl.ps1 off` and delete `%ProgramData%\dnsctl` using `-ErrorAction SilentlyContinue`. If UAC is cancelled or permissions prevent deletion, `%ProgramData%\dnsctl` may remain and require manual removal.
+- **Uninstall permissions**: `windows/uninstall.ps1` attempts to run `dnsctl.ps1 off` and delete `%ProgramData%\dnsctl`. If UAC is cancelled or permissions prevent deletion, it prints a warning to stderr instructing you to remove `%ProgramData%\dnsctl` from an elevated Administrator terminal.
 - **Manual Reversion** (if `dns-off` cannot run):
   1. Open **Settings → Network & internet → <Adapter> → DNS server assignment → Edit**, set back to **Automatic (DHCP)** or your prior static IPs (or run `Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses` in an elevated PowerShell).
   2. Delete `%ProgramData%\dnsctl\state.json`.

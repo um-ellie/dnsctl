@@ -4,7 +4,7 @@
 
 A minimal, safe command-line tool to switch system-wide DNS on Linux and Windows 11 with automatic lookup verification and exact rollback.
 
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2011-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2011-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![License](https://img.shields.io/badge/license-MIT-green)
 
 ## Key Features
 
@@ -68,4 +68,4 @@ Before running `dnsctl`, review the full technical breakdown of every file touch
 
 ## License
 
-No `LICENSE` file is currently present in this repository.
+Licensed under the [MIT License](LICENSE).
