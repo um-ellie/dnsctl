@@ -1,0 +1,47 @@
+: << 'CMDBLOCK'
+@echo off
+setlocal
+set "RAW_BASE=%DNSCTL_BASE_URL%"
+if "%RAW_BASE%"=="" set "RAW_BASE=https://raw.githubusercontent.com/um-ellie/dnsctl/main"
+if exist "%~dp0windows\install.ps1" (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0windows\install.ps1"
+) else (
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm '%RAW_BASE%/windows/install.ps1' | iex"
+)
+exit /b %ERRORLEVEL%
+CMDBLOCK
+#!/usr/bin/env bash
+# Unified OS-detecting installer for dnsctl (Linux and Windows 11).
+set -euo pipefail
+
+BASE_URL="${DNSCTL_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/main}"
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
+case "$OS_NAME" in
+    Linux)
+        if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/linux/install.sh" ]; then
+            exec bash "$SCRIPT_DIR/linux/install.sh" "$@"
+        fi
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        mkdir -p "$TMP_DIR/bin"
+        curl -fsSL "$BASE_URL/linux/install.sh" -o "$TMP_DIR/install.sh"
+        curl -fsSL "$BASE_URL/linux/bin/dnsctl" -o "$TMP_DIR/bin/dnsctl"
+        chmod +x "$TMP_DIR/install.sh" "$TMP_DIR/bin/dnsctl"
+        exec bash "$TMP_DIR/install.sh" "$@"
+        ;;
+    MINGW*|MSYS*|CYGWIN*)
+        if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/windows/install.ps1" ]; then
+            exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$SCRIPT_DIR/windows/install.ps1"
+        fi
+        exec powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm '$BASE_URL/windows/install.ps1' | iex"
+        ;;
+    *)
+        printf 'Error: Unsupported OS (%s). Supported: Linux, Windows 11.\n' "$OS_NAME" >&2
+        exit 1
+        ;;
+esac

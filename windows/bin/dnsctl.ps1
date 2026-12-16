@@ -1,0 +1,376 @@
+# dnsctl.ps1 - minimal, safe system-wide DNS switcher for Windows 11.
+# Supports active default-route adapter with exact DHCP/Static rollback and Mutex locking.
+$ErrorActionPreference = 'Stop'
+
+$DataDir = if ($env:DNSCTL_DATA_DIR) { $env:DNSCTL_DATA_DIR } else { Join-Path $env:ProgramData 'dnsctl' }
+$ConfigFile = Join-Path $DataDir 'config.json'
+$StateFile = Join-Path $DataDir 'state.json'
+$TestDomain = 'example.com'
+$ManagerName = 'Windows-DnsClient'
+
+$EXIT_USAGE = 1
+$EXIT_NOADMIN = 2
+$EXIT_NOMGR = 3
+$EXIT_INVALID = 4
+$EXIT_NOARGS = 5
+$EXIT_LOCKED = 6
+$EXIT_BACKEND = 7
+$EXIT_LOOKUP = 8
+$EXIT_ABORT = 10
+
+$Presets = @{
+    'cloudflare' = @('1.1.1.1', '1.0.0.1')
+    'google'     = @('8.8.8.8', '8.8.4.4')
+    'quad9'      = @('9.9.9.9', '149.112.112.112')
+}
+
+function Fail([string]$Message, [int]$Code = 1) {
+    [Console]::Error.WriteLine("Error: $Message")
+    exit $Code
+}
+
+function Test-ValidIPv4([string]$Ip) {
+    if ($Ip -notmatch '^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$') { return $false }
+    for ($i = 1; $i -le 4; $i++) {
+        $oct = $Matches[$i]
+        if ($oct -match '^0[0-9]') { return $false }
+        if ([int]$oct -gt 255) { return $false }
+    }
+    return $true
+}
+
+function Test-ValidIPv6([string]$Ip) {
+    if ([string]::IsNullOrWhiteSpace($Ip)) { return $false }
+    if ($Ip -notmatch ':' -or $Ip -eq '::' -or $Ip -match ':::' -or $Ip -notmatch '^[0-9a-fA-F:]+$') { return $false }
+    $parsed = $null
+    if (-not [System.Net.IPAddress]::TryParse($Ip, [ref]$parsed)) { return $false }
+    return ($parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6)
+}
+
+function Test-ValidServers([string[]]$Servers) {
+    if (-not $Servers -or $Servers.Count -eq 0) { return $false }
+    foreach ($s in $Servers) {
+        if (-not ((Test-ValidIPv4 $s) -or (Test-ValidIPv6 $s))) { return $false }
+    }
+    return $true
+}
+
+function Write-JsonAtomic([string]$Path, $Object) {
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $tmp = "$Path.tmp.$([System.Guid]::NewGuid().ToString('N'))"
+    try {
+        ($Object | ConvertTo-Json -Depth 5) | Set-Content -Path $tmp -Encoding UTF8
+        Move-Item -Path $tmp -Destination $Path -Force
+    } catch {
+        if (Test-Path $tmp) { Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
+function Read-SavedServers {
+    if (-not (Test-Path $ConfigFile)) { return @() }
+    try {
+        $raw = Get-Content -Path $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $list = @($raw.servers | Where-Object { $_ -is [string] -and $_.Trim() -ne '' })
+        if ($list.Count -gt 0 -and (Test-ValidServers $list)) { return $list }
+    } catch {}
+    return @()
+}
+
+function Read-State {
+    if (-not (Test-Path $StateFile)) { return $null }
+    try {
+        $st = Get-Content -Path $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($st.active -eq $true -and $null -ne $st.interface_index) { return $st }
+    } catch {}
+    return $null
+}
+
+function Get-ActiveAdapter {
+    $routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    if ($routes.Count -eq 0) {
+        $routes = @(Get-NetRoute -DestinationPrefix '::/0' -ErrorAction SilentlyContinue)
+    }
+    $upAdapters = @{}
+    foreach ($a in @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })) {
+        $upAdapters[$a.ifIndex] = $a
+    }
+    $best = $routes |
+        Where-Object { $upAdapters.ContainsKey($_.ifIndex) } |
+        Sort-Object { $_.RouteMetric + $_.InterfaceMetric } |
+        Select-Object -First 1
+    if (-not $best) { return $null }
+    return $upAdapters[$best.ifIndex]
+}
+
+function Get-AdapterDnsSnapshot([int]$InterfaceIndex, [string]$InterfaceGuid) {
+    $snap = @{}
+    foreach ($family in @('IPv4', 'IPv6')) {
+        $regSub = if ($family -eq 'IPv4') { 'Tcpip' } else { 'Tcpip6' }
+        $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$regSub\Parameters\Interfaces\$InterfaceGuid"
+        $mode = 'dhcp'
+        $servers = @()
+        try {
+            $ns = (Get-ItemProperty -Path $regPath -Name 'NameServer' -ErrorAction SilentlyContinue).NameServer
+            if (-not [string]::IsNullOrWhiteSpace($ns)) {
+                $mode = 'static'
+                $servers = @($ns -split '[, ]+' | Where-Object { $_ -ne '' })
+            }
+        } catch {}
+        if ($mode -eq 'static' -and $servers.Count -eq 0) {
+            $cur = Get-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -AddressFamily $family -ErrorAction SilentlyContinue
+            if ($cur -and $cur.ServerAddresses) { $servers = @($cur.ServerAddresses) }
+        }
+        $snap[$family] = @{ mode = $mode; servers = $servers }
+    }
+    return $snap
+}
+
+function Restore-AdapterDns([int]$InterfaceIndex, $PriorIpv4, $PriorIpv6) {
+    $pairs = @(
+        @{ Family = 'IPv4'; Prior = $PriorIpv4 },
+        @{ Family = 'IPv6'; Prior = $PriorIpv6 }
+    )
+    foreach ($p in $pairs) {
+        if ($null -eq $p.Prior) { continue }
+        if ($p.Prior.mode -eq 'static' -and $p.Prior.servers -and @($p.Prior.servers).Count -gt 0) {
+            Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses @($p.Prior.servers) -ErrorAction Stop
+        } else {
+            Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ResetServerAddresses -ErrorAction Stop
+        }
+    }
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+
+function Apply-AdapterDns([int]$InterfaceIndex, [string[]]$Servers) {
+    $v4 = @($Servers | Where-Object { Test-ValidIPv4 $_ })
+    $v6 = @($Servers | Where-Object { Test-ValidIPv6 $_ })
+    if ($v4.Count -gt 0 -and $v6.Count -gt 0) {
+        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $Servers -ErrorAction Stop
+    } elseif ($v4.Count -gt 0) {
+        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $v4 -ErrorAction Stop
+    } elseif ($v6.Count -gt 0) {
+        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $v6 -ErrorAction Stop
+    } else {
+        throw 'No valid IPv4 or IPv6 servers provided.'
+    }
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+
+function Test-DnsLookup {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            $res = Resolve-DnsName -Name $TestDomain -DnsOnly -ErrorAction Stop
+            if ($res) { return $true }
+        } catch {}
+        if ($attempt -lt 3) { Start-Sleep -Seconds 1 }
+    }
+    return $false
+}
+
+function Invoke-ApplyAndVerify([string[]]$Servers) {
+    $adapter = Get-ActiveAdapter
+    if (-not $adapter) { Fail 'No active network adapter with a default route found.' $EXIT_NOMGR }
+
+    $prevState = Read-State
+    $hadState = ($null -ne $prevState)
+    $targetIdx = if ($hadState) { [int]$prevState.interface_index } else { [int]$adapter.ifIndex }
+    $targetAlias = if ($hadState) { [string]$prevState.interface_alias } else { [string]$adapter.Name }
+
+    if ($hadState) {
+        $priorV4 = $prevState.prior_ipv4
+        $priorV6 = $prevState.prior_ipv6
+        $prevApplied = @($prevState.applied_servers)
+    } else {
+        $snap = Get-AdapterDnsSnapshot -InterfaceIndex $targetIdx -InterfaceGuid $adapter.InterfaceGuid
+        $priorV4 = $snap['IPv4']
+        $priorV6 = $snap['IPv6']
+        $prevApplied = @()
+    }
+
+    $rollback = {
+        try {
+            if ($hadState -and $prevApplied.Count -gt 0) {
+                Apply-AdapterDns -InterfaceIndex $targetIdx -Servers $prevApplied
+            } else {
+                Restore-AdapterDns -InterfaceIndex $targetIdx -PriorIpv4 $priorV4 -PriorIpv6 $priorV6
+            }
+        } catch {}
+    }
+
+    try {
+        Apply-AdapterDns -InterfaceIndex $targetIdx -Servers $Servers
+    } catch {
+        & $rollback
+        Fail "Failed to apply DNS via $ManagerName; rolled back to previous DNS." $EXIT_BACKEND
+    }
+
+    if (-not (Test-DnsLookup)) {
+        & $rollback
+        Fail "DNS lookup check failed ($TestDomain); rolled back to previous DNS." $EXIT_LOOKUP
+    }
+
+    $newState = @{
+        active          = $true
+        interface_index = $targetIdx
+        interface_alias = $targetAlias
+        applied_servers = @($Servers)
+        prior_ipv4      = $priorV4
+        prior_ipv6      = $priorV6
+    }
+    try {
+        Write-JsonAtomic -Path $StateFile -Object $newState
+    } catch {
+        & $rollback
+        Fail "Failed to write state file: $StateFile" $EXIT_ABORT
+    }
+    return $targetAlias
+}
+
+function Cmd-On([string[]]$CmdArgs) {
+    if ($CmdArgs.Count -gt 0) { Fail "Unknown option for dns-on: $($CmdArgs[0]) (Usage: dns-on [-h|--help])" $EXIT_USAGE }
+    $saved = Read-SavedServers
+    $target = if ($saved.Count -gt 0) { $saved } else { $Presets['cloudflare'] }
+    $alias = Invoke-ApplyAndVerify -Servers $target
+    Write-Output "Custom DNS enabled: $($target -join ' ') (adapter: $alias, backend: $ManagerName)."
+}
+
+function Cmd-Off([string[]]$CmdArgs) {
+    if ($CmdArgs.Count -gt 0) { Fail "Unknown option for dns-off: $($CmdArgs[0]) (Usage: dns-off [-h|--help])" $EXIT_USAGE }
+    $st = Read-State
+    if (-not $st) {
+        Write-Output "Custom DNS is already off (backend: $ManagerName)."
+        return
+    }
+    try {
+        Restore-AdapterDns -InterfaceIndex ([int]$st.interface_index) -PriorIpv4 $st.prior_ipv4 -PriorIpv6 $st.prior_ipv6
+    } catch {
+        Fail "Failed to restore DNS via $ManagerName." $EXIT_BACKEND
+    }
+    Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue
+    Write-Output "Custom DNS disabled; original DNS restored (adapter: $($st.interface_alias), backend: $ManagerName)."
+}
+
+function Cmd-Set([string[]]$CmdArgs) {
+    if ($CmdArgs.Count -eq 0) { Fail 'No DNS servers specified (Usage: dns-set <server|preset> [server...]).' $EXIT_NOARGS }
+    if ($CmdArgs[0].StartsWith('-')) { Fail "Unknown option for dns-set: $($CmdArgs[0]) (Usage: dns-set <server|preset> [server...])" $EXIT_USAGE }
+
+    $servers = @()
+    if ($CmdArgs.Count -eq 1 -and $Presets.ContainsKey($CmdArgs[0])) {
+        $servers = $Presets[$CmdArgs[0]]
+    } else {
+        if (-not (Test-ValidServers $CmdArgs)) {
+            Fail "Invalid DNS IP address or unknown preset: $($CmdArgs -join ' ')" $EXIT_INVALID
+        }
+        $servers = $CmdArgs
+    }
+
+    $msg = "Saved DNS servers: $($servers -join ' ') (run dns-on to activate)."
+    $st = Read-State
+    if ($st) {
+        $alias = Invoke-ApplyAndVerify -Servers $servers
+        $msg = "Saved and applied DNS servers: $($servers -join ' ') (adapter: $alias, backend: $ManagerName)."
+    }
+
+    try {
+        Write-JsonAtomic -Path $ConfigFile -Object @{ servers = @($servers) }
+    } catch {
+        Fail "Failed to write config file: $ConfigFile" $EXIT_ABORT
+    }
+    Write-Output $msg
+}
+
+function Cmd-Status([string[]]$CmdArgs) {
+    if ($CmdArgs.Count -gt 0) { Fail "Unknown option for dns-status: $($CmdArgs[0]) (Usage: dns-status [-h|--help])" $EXIT_USAGE }
+    $st = Read-State
+    $stateStr = if ($st) { 'on' } else { 'off' }
+    $adapter = Get-ActiveAdapter
+    $mgr = if ($adapter) { $ManagerName } else { 'unknown' }
+    $activeList = @()
+    if ($st -and $st.applied_servers) {
+        $activeList = @($st.applied_servers)
+    } elseif ($adapter) {
+        $v4 = Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        $v6 = Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue
+        if ($v4 -and $v4.ServerAddresses) { $activeList += @($v4.ServerAddresses) }
+        if ($v6 -and $v6.ServerAddresses) { $activeList += @($v6.ServerAddresses) }
+    }
+    $serversStr = if ($activeList.Count -gt 0) { $activeList -join ' ' } else { 'none' }
+    $lookupStr = if (Test-DnsLookup) { 'ok' } else { 'failed' }
+    Write-Output "Custom DNS : $stateStr"
+    Write-Output "Servers    : $serversStr"
+    Write-Output "Manager    : $mgr"
+    Write-Output "Lookup     : $lookupStr"
+}
+
+function Show-Help([string]$Sub) {
+    switch ($Sub) {
+        'on'     { Write-Output "Usage: dns-on [-h|--help]`nEnable saved custom DNS (defaults to cloudflare if unset)." }
+        'off'    { Write-Output "Usage: dns-off [-h|--help]`nRestore the original system DNS (DHCP or previous static)." }
+        'set'    { Write-Output "Usage: dns-set <server|preset> [server...] | [-h|--help]`nSave IPv4/IPv6 servers or a built-in preset (cloudflare, google, quad9) and apply if active." }
+        'status' { Write-Output "Usage: dns-status [-h|--help]`nShow custom DNS state, active servers, DNS manager, and test lookup." }
+        default  { Write-Output "Usage: dnsctl <on|off|set|status> [options]`nCommands: dns-on, dns-off, dns-set, dns-status. Run `"<command> --help`" for details." }
+    }
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Invoke-Elevated([string[]]$ForwardArgs) {
+    if ($env:DNSCTL_SKIP_ELEVATION -eq '1' -or (Test-IsAdmin)) { return }
+    $outFile = Join-Path $env:TEMP "dnsctl-out-$([System.Guid]::NewGuid().ToString('N')).txt"
+    $codeFile = Join-Path $env:TEMP "dnsctl-code-$([System.Guid]::NewGuid().ToString('N')).txt"
+    $argStr = ($ForwardArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
+    $inner = "& '$($PSCommandPath -replace "'", "''")' $argStr *> '$outFile'; `$LASTEXITCODE | Out-File -FilePath '$codeFile' -Encoding ascii"
+    try {
+        $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $inner) -Verb RunAs -Wait -PassThru -WindowStyle Hidden
+        if (Test-Path $outFile) { Get-Content -Path $outFile | ForEach-Object { Write-Output $_ } }
+        $exitCode = if (Test-Path $codeFile) { [int](Get-Content -Path $codeFile -Raw).Trim() } else { $proc.ExitCode }
+        exit $exitCode
+    } catch {
+        Fail 'Administrator privileges required (UAC cancelled or unavailable).' $EXIT_NOADMIN
+    } finally {
+        Remove-Item -Path $outFile, $codeFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-WithLock([scriptblock]$Action) {
+    $createdNew = $false
+    $mutex = $null
+    $acquired = $false
+    try {
+        $mutex = New-Object System.Threading.Mutex($false, 'Global\dnsctl.lock', [ref]$createdNew)
+        $acquired = $mutex.WaitOne(0)
+        if (-not $acquired) { Fail 'Another dnsctl command is already running.' $EXIT_LOCKED }
+        & $Action
+    } catch [System.Threading.AbandonedMutexException] {
+        $acquired = $true
+        & $Action
+    } finally {
+        if ($mutex) {
+            if ($acquired) { try { $mutex.ReleaseMutex() } catch {} }
+            $mutex.Dispose()
+        }
+    }
+}
+
+# Main dispatch
+$Sub = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
+$Rest = if ($args.Count -gt 1) { [string[]]$args[1..($args.Count - 1)] } else { @() }
+
+if ($Sub -in @('', '-h', '--help', 'help')) { Show-Help ''; exit 0 }
+foreach ($a in $Rest) {
+    if ($a -in @('-h', '--help')) { Show-Help $Sub; exit 0 }
+}
+
+switch ($Sub) {
+    'on'     { Invoke-Elevated $args; Invoke-WithLock { Cmd-On $Rest } }
+    'off'    { Invoke-Elevated $args; Invoke-WithLock { Cmd-Off $Rest } }
+    'set'    { Invoke-Elevated $args; Invoke-WithLock { Cmd-Set $Rest } }
+    'status' { Cmd-Status $Rest }
+    default  { Fail "Unknown command: $Sub (Usage: dnsctl <on|off|set|status> [-h|--help])" $EXIT_USAGE }
+}
