@@ -394,24 +394,90 @@ EOF
     done
 }
 
-# 8. install.sh and uninstall.sh lifecycle
+# 8. install.sh and uninstall.sh lifecycle (~/.local/bin)
 test_install_uninstall() {
-    local tdir
+    local tdir out
     tdir="$(setup_env inst)"
-    rm -rf "$tdir/root/usr" "$tdir/root/etc/dnsctl.conf"
+    rm -rf "$tdir/root/etc/dnsctl.conf" "$tdir/home"
+    mkdir -p "$tdir/home"
 
-    DNSCTL_ROOT="$tdir/root" bash "$REPO_DIR/install.sh" >/dev/null
-    assert_eq "$([ -x "$tdir/root/usr/local/bin/dnsctl" ] && echo yes)" "yes" "install.sh copies bin/dnsctl"
-    assert_eq "$([ -L "$tdir/root/usr/local/bin/dns-on" ] && echo yes)" "yes" "install.sh creates dns-on symlink"
-    assert_eq "$(stat -c '%a' "$tdir/root/etc/dnsctl.conf")" "644" "install.sh creates 0644 config"
+    out="$(HOME="$tdir/home" PATH="/usr/bin:/bin" bash "$REPO_DIR/install.sh")"
+    assert_eq "$([ -x "$tdir/home/.local/bin/dnsctl" ] && echo yes)" "yes" "install.sh copies bin/dnsctl to ~/.local/bin"
+    assert_eq "$([ -L "$tdir/home/.local/bin/dns-on" ] && echo yes)" "yes" "install.sh creates dns-on symlink in ~/.local/bin"
+    assert_contains "$out" "Add $tdir/home/.local/bin to your PATH" "install.sh prints PATH hint when missing"
     assert_eq "$([ ! -d "$tdir/root/etc/systemd" ] && echo yes)" "yes" "install.sh creates no systemd files"
 
-    DNSCTL_ROOT="$tdir/root" PATH="$tdir/bin:/usr/bin:/bin" "$tdir/root/usr/local/bin/dns-on" >/dev/null
+    HOME="$tdir/home" DNSCTL_ROOT="$tdir/root" PATH="$tdir/bin:/usr/bin:/bin" "$tdir/home/.local/bin/dns-on" >/dev/null
     assert_eq "$([ -f "$tdir/root/run/resolvconf/interfaces/dnsctl" ] && echo on)" "on" "installed dns-on activates DNS"
 
-    DNSCTL_ROOT="$tdir/root" PATH="$tdir/bin:/usr/bin:/bin" bash "$REPO_DIR/uninstall.sh" >/dev/null
+    HOME="$tdir/home" DNSCTL_ROOT="$tdir/root" PATH="$tdir/bin:/usr/bin:/bin" bash "$REPO_DIR/uninstall.sh" >/dev/null
     assert_eq "$([ ! -f "$tdir/root/run/resolvconf/interfaces/dnsctl" ] && echo off)" "off" "uninstall.sh runs dns-off first"
-    assert_eq "$([ ! -e "$tdir/root/usr/local/bin/dnsctl" ] && [ ! -e "$tdir/root/etc/dnsctl.conf" ] && echo clean)" "clean" "uninstall.sh removes installed files"
+    assert_eq "$([ ! -e "$tdir/home/.local/bin/dnsctl" ] && [ ! -e "$tdir/home/.local/bin/dns-on" ] && [ ! -e "$tdir/root/etc/dnsctl.conf" ] && echo clean)" "clean" "uninstall.sh removes installed files"
+}
+
+test_hardening_and_optimizations() {
+    local tdir out rc=0
+    tdir="$(setup_env harden)"
+
+    # 1. IPv4-mapped IPv6 validation
+    run_in_env "$tdir" dns-set "::ffff:1.1.1.1" >/dev/null
+    assert_eq "$(grep '^SERVERS=' "$tdir/root/etc/dnsctl.conf")" 'SERVERS="::ffff:1.1.1.1"' "accepts valid IPv4-mapped IPv6"
+    rc=0; run_in_env "$tdir" dns-set "::ffff:999.1.1.1" 2>/dev/null || rc=$?
+    assert_eq "$rc" "4" "rejects invalid IPv4-mapped IPv6 with exit 4"
+
+    # 2. dnsctl presets command
+    out="$(run_in_env "$tdir" dnsctl presets)"
+    assert_contains "$out" "cloudflare" "dnsctl presets lists cloudflare"
+    assert_contains "$out" "8.8.8.8 8.8.4.4" "dnsctl presets lists google IPs"
+
+    # 3. --no-verify and DNSCTL_TEST_DOMAIN
+    MOCK_LOOKUP_FAIL=1 run_in_env "$tdir" dns-on --no-verify >/dev/null
+    assert_eq "$([ -f "$tdir/root/run/resolvconf/interfaces/dnsctl" ] && echo on)" "on" "dns-on --no-verify succeeds even when lookup fails"
+    run_in_env "$tdir" dns-off >/dev/null
+
+    # 4. cmd_set config write failure rolls back active DNS
+    run_in_env "$tdir" dns-set 1.1.1.1 >/dev/null
+    run_in_env "$tdir" dns-on >/dev/null
+    chmod 555 "$tdir/root/etc"
+    rc=0; run_in_env "$tdir" dns-set 8.8.8.8 2>/dev/null || rc=$?
+    chmod 755 "$tdir/root/etc"
+    assert_eq "$rc" "10" "cmd_set config write failure exits 10"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dnsctl")" "1.1.1.1" "cmd_set config write failure rolls back active DNS to 1.1.1.1"
+    run_in_env "$tdir" dns-off >/dev/null
+
+    # 5. systemd-resolved backend (when openresolv & NetworkManager absent)
+    rm -f "$tdir/bin/resolvconf" "$tdir/root/etc/resolvconf.conf"
+    cat > "$tdir/bin/ip" <<'EOF'
+#!/usr/bin/env bash
+echo "default via 192.168.1.1 dev eth0 proto dhcp"
+EOF
+    cat > "$tdir/bin/resolvectl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="${DNSCTL_ROOT}/run/mock_resolvectl_dns"
+case "${1:-}" in
+    status) exit 0 ;;
+    dns) shift; iface="$1"; shift; echo "$iface:$*" > "$STATE"; exit 0 ;;
+    revert) rm -f "$STATE"; exit 0 ;;
+    query) [ "${MOCK_LOOKUP_FAIL:-0}" = "1" ] && exit 1; exit 0 ;;
+esac
+EOF
+    chmod +x "$tdir/bin/ip" "$tdir/bin/resolvectl"
+    MOCK_NM_STATE=stopped run_in_env "$tdir" dns-on >/dev/null
+    assert_eq "$([ -f "$tdir/root/run/dnsctl.resolved.state" ] && echo on)" "on" "systemd-resolved activates and writes state"
+    out="$(MOCK_NM_STATE=stopped run_in_env "$tdir" dns-status)"
+    assert_contains "$out" "Manager    : systemd-resolved" "dns-status reports systemd-resolved"
+    MOCK_NM_STATE=stopped run_in_env "$tdir" dns-off >/dev/null
+    assert_eq "$([ ! -f "$tdir/root/run/dnsctl.resolved.state" ] && echo off)" "off" "systemd-resolved dns-off cleans state"
+
+    # 6. Progressive backoff timing (< 4s on lookup failure with real sleep)
+    local t0 t1 elapsed
+    t0="$(date +%s)"
+    rc=0; MOCK_FAST_SLEEP=0 MOCK_LOOKUP_FAIL=1 MOCK_NM_STATE=stopped run_in_env "$tdir" dns-on 2>/dev/null || rc=$?
+    t1="$(date +%s)"
+    elapsed=$((t1 - t0))
+    assert_eq "$rc" "8" "systemd-resolved lookup failure exits 8"
+    assert_eq "$((elapsed < 4))" "1" "lookup failure backoff completes in under 4s (took ${elapsed}s)"
 }
 
 test_set_and_validation
@@ -423,6 +489,7 @@ test_status_unprivileged
 test_nonroot_status_sbin_path
 test_elevation_nomgr_help
 test_install_uninstall
+test_hardening_and_optimizations
 
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

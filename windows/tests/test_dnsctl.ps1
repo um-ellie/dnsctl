@@ -94,6 +94,50 @@ exit `$LASTEXITCODE
     Assert-Eq $r.Code 8 'dns-on lookup failure exits 8'
     Assert-Eq (Test-Path (Join-Path $d5 'state.json')) $false 'failed dns-on does not leave state.json'
 
+    # 6. --no-verify bypasses lookup failure and presets command works
+    $d6 = Join-Path $TmpBase 't6'
+    $r = Invoke-DnsctlMock @('on', '--no-verify') $d6 -LookupOk $false
+    Assert-Eq $r.Code 0 'dns-on --no-verify succeeds when lookup fails'
+    $r = Invoke-DnsctlMock @('presets') $d6
+    Assert-Eq $r.Code 0 'dnsctl presets exits 0'
+
+    # 7. Mixed static IPv4 + DHCP IPv6 restore does not clobber IPv4
+    $d7 = Join-Path $TmpBase 't7'
+    $mixScript = @"
+`$env:DNSCTL_DATA_DIR = '$d7'
+`$env:DNSCTL_SKIP_ELEVATION = '1'
+`$script:Log = @()
+function Get-NetRoute { param(`$DestinationPrefix, `$ErrorAction) @([PSCustomObject]@{ ifIndex = 12; RouteMetric = 0; InterfaceMetric = 25 }) }
+function Get-NetAdapter { param(`$ErrorAction) @([PSCustomObject]@{ ifIndex = 12; Name = 'Wi-Fi'; Status = 'Up'; InterfaceGuid = '{00000000-0000-0000-0000-000000000012}' }) }
+function Get-ItemProperty { param(`$Path, `$Name, `$ErrorAction)
+    if (`$Path -like '*\Tcpip\*') { return [PSCustomObject]@{ NameServer = '9.9.9.9' } }
+    return `$null
+}
+function Get-DnsClientServerAddress { param(`$InterfaceIndex, `$AddressFamily, `$ErrorAction)
+    return @([PSCustomObject]@{ ServerAddresses = @('9.9.9.9') })
+}
+function Set-DnsClientServerAddress { param(`$InterfaceIndex, `$ServerAddresses, [switch]`$ResetServerAddresses, `$ErrorAction)
+    if (`$ResetServerAddresses) { `$script:Log += 'RESET' }
+    else { `$script:Log += ('SET:' + (`$ServerAddresses -join ',')) }
+}
+function Clear-DnsClientCache { param(`$ErrorAction) }
+function Resolve-DnsName { param(`$Name, [switch]`$DnsOnly, `$ErrorAction) @([PSCustomObject]@{ IPAddress = '93.184.216.34' }) }
+& '$ScriptPath' on | Out-Null
+`$script:Log = @()
+& '$ScriptPath' off | Out-Null
+Write-Output (`$script:Log -join '|')
+"@
+    $mixOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $mixScript 2>&1 | Out-String).Trim()
+    Assert-Eq $mixOut 'RESET|SET:9.9.9.9' 'mixed static IPv4 + DHCP IPv6 resets first then restores 9.9.9.9'
+
+    # 8. Installer generates wrapper shortcuts from single dnsctl.cmd
+    $instDir = Join-Path $TmpBase 'inst'
+    $env:DNSCTL_INSTALL_DIR = $instDir
+    $env:DNSCTL_SKIP_PATH = '1'
+    & (Join-Path $RepoDir 'windows\install.ps1') | Out-Null
+    Assert-Eq (Test-Path (Join-Path $instDir 'bin\dns-on.cmd')) $true 'install.ps1 generates dns-on.cmd'
+    Assert-Eq (Test-Path (Join-Path $instDir 'bin\dns-status.cmd')) $true 'install.ps1 generates dns-status.cmd'
+
     Write-Output "`nResults: $Pass passed, $Fail failed"
     if ($Fail -gt 0) { exit 1 }
 } finally {
