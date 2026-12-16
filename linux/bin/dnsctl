@@ -27,6 +27,7 @@ EXIT_LOOKUP=8
 EXIT_SIGNAL=9
 EXIT_ABORT=10
 
+PRESET_ORDER=(cloudflare google quad9)
 declare -A PRESETS=(
     [cloudflare]="1.1.1.1 1.0.0.1"
     [google]="8.8.8.8 8.8.4.4"
@@ -196,84 +197,94 @@ resolved_default_iface() {
     printf '%s' "$iface"
 }
 
-backend_status() {
-    case "$BACKEND" in
-        openresolv) [ -n "$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)" ] || [ -f "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ] ;;
-        NetworkManager) [ -f "$NM_DROPIN" ] ;;
-        systemd-resolved) [ -f "$RESOLVED_STATE" ] ;;
-        *) return 1 ;;
-    esac
-}
-
-# Read dnsctl's currently active servers from the backend for exact rollback.
-backend_active_servers() {
-    local out="" val=""
-    case "$BACKEND" in
-        openresolv)
+_backend_openresolv() {
+    local op="$1"; shift
+    case "$op" in
+        status) [ -n "$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)" ] || [ -f "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ] ;;
+        servers)
+            local out=""
             out="$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)"
             if [ -z "$out" ] && [ -r "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ]; then
                 out="$(cat "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" 2>/dev/null || true)"
             fi
             printf '%s\n' "$out" | parse_nameservers ;;
-        NetworkManager)
-            val="$(read_kv "$NM_DROPIN" "servers" || true)"
-            [ -n "$val" ] && printf '%s' "${val//,/ }" ;;
-        systemd-resolved)
-            read_kv "$RESOLVED_STATE" "SERVERS" || true ;;
+        apply) printf 'nameserver %s\n' "$@" | resolvconf -m 0 -x -a "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
+        remove) ! _backend_openresolv status || resolvconf -d "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
     esac
 }
 
-backend_apply() {
-    case "$BACKEND" in
-        openresolv) printf 'nameserver %s\n' "$@" | resolvconf -m 0 -x -a "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
-        NetworkManager)
+_backend_nm() {
+    local op="$1"; shift
+    case "$op" in
+        status) [ -f "$NM_DROPIN" ] ;;
+        servers)
+            local val=""
+            val="$(read_kv "$NM_DROPIN" "servers" || true)"
+            [ -n "$val" ] && printf '%s' "${val//,/ }" ;;
+        apply)
             local IFS=,
             local csv="$*"
             write_atomic "$NM_DROPIN" "$(printf '# Managed by dnsctl; do not edit manually.\n[global-dns-domain-*]\nservers=%s\n' "$csv")" || return 1
             nmcli general reload conf >/dev/null 2>&1 ;;
-        systemd-resolved)
-            local iface=""
-            iface="$(read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
-            [ -z "$iface" ] && iface="$(resolved_default_iface)"
-            [ -n "$iface" ] || return 1
-            resolvectl dns "$iface" "$@" >/dev/null 2>&1 || return 1
-            if ! write_atomic "$RESOLVED_STATE" "$(printf 'INTERFACE=%s\nSERVERS=%s\n' "$iface" "$*")"; then
-                [ -f "$RESOLVED_STATE" ] || resolvectl revert "$iface" >/dev/null 2>&1 || true
-                return 1
-            fi ;;
-        *) return 1 ;;
-    esac
-}
-
-backend_remove() {
-    case "$BACKEND" in
-        openresolv) ! backend_status || resolvconf -d "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
-        NetworkManager)
+        remove)
             if [ -f "$NM_DROPIN" ]; then
                 rm -f "$NM_DROPIN"
                 nmcli general reload conf >/dev/null 2>&1 || return 1
             fi ;;
-        systemd-resolved)
+    esac
+}
+
+_backend_resolved() {
+    local op="$1"; shift
+    case "$op" in
+        status) [ -f "$RESOLVED_STATE" ] ;;
+        servers) read_kv "$RESOLVED_STATE" "SERVERS" || true ;;
+        apply)
+            local prev_iface="" cur_iface=""
+            prev_iface="$(read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
+            cur_iface="$(resolved_default_iface)"
+            [ -z "$cur_iface" ] && cur_iface="$prev_iface"
+            [ -n "$cur_iface" ] || return 1
+            if [ -n "$prev_iface" ] && [ "$prev_iface" != "$cur_iface" ]; then
+                resolvectl revert "$prev_iface" >/dev/null 2>&1 || true
+            fi
+            resolvectl dns "$cur_iface" "$@" >/dev/null 2>&1 || return 1
+            if ! write_atomic "$RESOLVED_STATE" "$(printf 'INTERFACE=%s\nSERVERS=%s\n' "$cur_iface" "$*")"; then
+                [ -f "$RESOLVED_STATE" ] || resolvectl revert "$cur_iface" >/dev/null 2>&1 || true
+                return 1
+            fi ;;
+        remove)
             if [ -f "$RESOLVED_STATE" ]; then
                 local iface=""
                 iface="$(read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
                 [ -n "$iface" ] && { resolvectl revert "$iface" >/dev/null 2>&1 || return 1; }
                 rm -f "$RESOLVED_STATE"
             fi ;;
+    esac
+}
+
+backend_dispatch() {
+    case "$BACKEND" in
+        openresolv) _backend_openresolv "$@" ;;
+        NetworkManager) _backend_nm "$@" ;;
+        systemd-resolved) _backend_resolved "$@" ;;
         *) return 1 ;;
     esac
 }
 
-# Retry lookup up to 3 times with progressive backoff (0.2s, 0.5s).
+backend_status() { backend_dispatch status; }
+backend_active_servers() { backend_dispatch servers; }
+backend_apply() { backend_dispatch apply "$@"; }
+backend_remove() { backend_dispatch remove; }
+
+# Retry lookup up to 3 times with progressive backoff (0.2s, 0.5s) via system resolver.
 verify_lookup() {
     [ "$NO_VERIFY" -eq 1 ] && return 0
-    local server="${1:-}" attempt
+    local attempt
     local -a delays=(0.2 0.5)
     for attempt in 1 2 3; do
         if [ -z "$ROOT" ] && [ "$BACKEND" = "systemd-resolved" ] && command -v resolvectl >/dev/null 2>&1; then
             timeout 1 resolvectl query "$TEST_DOMAIN" >/dev/null 2>&1 && return 0
-        elif [ -z "$ROOT" ] && [ -n "$server" ] && command -v dig >/dev/null 2>&1; then
-            timeout 1 dig +time=1 +tries=1 @"$server" "$TEST_DOMAIN" >/dev/null 2>&1 && return 0
         else
             timeout 1 getent hosts "$TEST_DOMAIN" >/dev/null 2>&1 && return 0
         fi
@@ -305,12 +316,11 @@ apply_and_verify() {
         rollback
         die "Failed to apply DNS via $BACKEND; rolled back to previous DNS." "$EXIT_BACKEND"
     fi
-    if ! verify_lookup "${1:-}"; then
+    if ! verify_lookup; then
         ROLLBACK_ARMED=0
         rollback
         die "DNS lookup check failed ($TEST_DOMAIN); rolled back to previous DNS." "$EXIT_LOOKUP"
     fi
-    ROLLBACK_ARMED=0
 }
 
 cmd_on() {
@@ -319,7 +329,7 @@ cmd_on() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --no-verify) NO_VERIFY=1; shift ;;
-            *) die "Unknown option for dns-on: $1 (Usage: dns-on [--no-verify] [-h|--help])" "$EXIT_USAGE" ;;
+            *) die "Unknown option or argument for dns-on: $1 (run dns-set first to save servers; Usage: dns-on [--no-verify] [-h|--help])" "$EXIT_USAGE" ;;
         esac
     done
     detect_backend || die "No supported DNS manager found (openresolv, NetworkManager, or systemd-resolved)." "$EXIT_NOMGR"
@@ -327,6 +337,7 @@ cmd_on() {
     target="${CFG_SERVERS:-${PRESETS[cloudflare]}}"
     read -ra servers <<< "$target"
     apply_and_verify "${servers[@]}"
+    ROLLBACK_ARMED=0
     printf 'Custom DNS enabled: %s (backend: %s).\n' "$target" "$BACKEND"
 }
 
@@ -366,30 +377,49 @@ cmd_set() {
         msg="Saved and applied DNS servers: ${servers[*]} (backend: $BACKEND)."
     fi
     if ! write_atomic "$CONF_FILE" "$(printf '# dnsctl configuration\nSERVERS="%s"\n' "${servers[*]}")"; then
+        ROLLBACK_ARMED=0
         [ "$applied" -eq 1 ] && rollback
         die "Failed to write config file: $CONF_FILE" "$EXIT_ABORT"
     fi
+    ROLLBACK_ARMED=0
     printf '%s\n' "$msg"
 }
 
 cmd_presets() {
     [ $# -eq 0 ] || die "Unknown option for presets: $1 (Usage: dnsctl presets [-h|--help])" "$EXIT_USAGE"
     local name
-    for name in cloudflare google quad9; do
+    for name in "${PRESET_ORDER[@]}"; do
         printf '%-12s %s\n' "$name" "${PRESETS[$name]}"
     done
 }
 
 cmd_status() {
-    [ $# -eq 0 ] || die "Unknown option for dns-status: $1 (Usage: dns-status [-h|--help])" "$EXIT_USAGE"
+    local fast=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --fast) fast=1; shift ;;
+            *) die "Unknown option for dns-status: $1 (Usage: dns-status [--fast] [-h|--help])" "$EXIT_USAGE" ;;
+        esac
+    done
     local state="off" active="" lookup_line="failed"
     if detect_backend && backend_status; then state="on"; fi
     read_conf
     [ -r "$RESOLV_CONF" ] && active="$(parse_nameservers < "$RESOLV_CONF")"
     [ -z "$active" ] && [ "$state" = "on" ] && active="$(backend_active_servers || true)"
-    if timeout 3 getent hosts "$TEST_DOMAIN" >/dev/null 2>&1; then lookup_line="ok"; fi
+    if [ "$fast" -eq 1 ]; then
+        lookup_line="skipped"
+    elif timeout 1 getent hosts "$TEST_DOMAIN" >/dev/null 2>&1; then
+        lookup_line="ok"
+    fi
     printf 'Custom DNS : %s\nServers    : %s\nSaved      : %s\nManager    : %s\nLookup     : %s\n' \
         "$state" "${active:-none}" "${CFG_SERVERS:-none}" "$BACKEND" "$lookup_line"
+}
+
+cmd_purge() {
+    if detect_backend && backend_status; then
+        backend_remove >/dev/null 2>&1 || true
+    fi
+    rm -f "$CONF_FILE" "$LOCK_FILE" "$RESOLVED_STATE" "$NM_DROPIN"
 }
 
 acquire_lock() {
@@ -412,13 +442,16 @@ maybe_elevate() {
 }
 
 print_help() {
+    local preset_list
+    preset_list="$(printf '%s, ' "${PRESET_ORDER[@]}")"
+    preset_list="${preset_list%, }"
     case "${1:-}" in
         on|dns-on) printf 'Usage: dns-on [--no-verify] [-h|--help]\nEnable saved custom DNS (defaults to cloudflare if unset).\n' ;;
         off|dns-off) printf 'Usage: dns-off [-h|--help]\nRemove dnsctl custom DNS entry and restore the original system DNS.\n' ;;
-        set|dns-set) printf 'Usage: dns-set [--no-verify] <server|preset> [server...] | [-h|--help]\nSave IPv4/IPv6 servers or a built-in preset (cloudflare, google, quad9) and apply if active.\n' ;;
-        status|dns-status) printf 'Usage: dns-status [-h|--help]\nShow custom DNS state, active servers, DNS manager, and test lookup.\n' ;;
+        set|dns-set) printf 'Usage: dns-set [--no-verify] <server|preset> [server...] | [-h|--help]\nSave IPv4/IPv6 servers or a built-in preset (%s) and apply if active.\n' "$preset_list" ;;
+        status|dns-status) printf 'Usage: dns-status [--fast] [-h|--help]\nShow custom DNS state, active servers, DNS manager, and test lookup.\n' ;;
         presets) printf 'Usage: dnsctl presets [-h|--help]\nList built-in DNS presets and their server IP addresses.\n' ;;
-        *) printf 'Usage: dnsctl <on|off|set|status|presets> [options]\nSymlinks: dns-on, dns-off, dns-set, dns-status. Presets: cloudflare, google, quad9.\n' ;;
+        *) printf 'Usage: dnsctl <on|off|set|status|presets> [options]\nSymlinks: dns-on, dns-off, dns-set, dns-status. Presets: %s.\n' "$preset_list" ;;
     esac
 }
 
@@ -438,6 +471,7 @@ main() {
         set|dns-set) maybe_elevate "${orig_args[@]}"; acquire_lock; cmd_set "$@" ;;
         status|dns-status) cmd_status "$@" ;;
         presets) cmd_presets "$@" ;;
+        _purge) maybe_elevate "${orig_args[@]}"; acquire_lock; cmd_purge ;;
         *) die "Unknown command: $sub (Usage: dnsctl <on|off|set|status|presets> [-h|--help])" "$EXIT_USAGE" ;;
     esac
 }

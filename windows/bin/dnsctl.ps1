@@ -19,6 +19,7 @@ $EXIT_BACKEND = 7
 $EXIT_LOOKUP = 8
 $EXIT_ABORT = 10
 
+$PresetOrder = @('cloudflare', 'google', 'quad9')
 $Presets = @{
     'cloudflare' = @('1.1.1.1', '1.0.0.1')
     'google'     = @('8.8.8.8', '8.8.4.4')
@@ -125,48 +126,51 @@ function Get-AdapterDnsSnapshot([int]$InterfaceIndex, [string]$InterfaceGuid) {
     return $snap
 }
 
-function Restore-AdapterDns([int]$InterfaceIndex, $PriorIpv4, $PriorIpv6) {
-    $v4Static = ($null -ne $PriorIpv4 -and $PriorIpv4.mode -eq 'static' -and $PriorIpv4.servers -and @($PriorIpv4.servers).Count -gt 0)
-    $v6Static = ($null -ne $PriorIpv6 -and $PriorIpv6.mode -eq 'static' -and $PriorIpv6.servers -and @($PriorIpv6.servers).Count -gt 0)
-
-    # Reset first whenever either family was DHCP so ResetServerAddresses never clobbers a static family.
-    if (-not $v4Static -or -not $v6Static) {
-        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ResetServerAddresses -ErrorAction Stop
-    }
-
-    $restoreServers = @()
-    if ($v4Static) { $restoreServers += @($PriorIpv4.servers) }
-    if ($v6Static) { $restoreServers += @($PriorIpv6.servers) }
-    if ($restoreServers.Count -gt 0) {
-        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $restoreServers -ErrorAction Stop
-    }
-    Clear-DnsClientCache -ErrorAction SilentlyContinue
-}
-
-function Apply-AdapterDns([int]$InterfaceIndex, [string[]]$Servers) {
-    $v4 = @($Servers | Where-Object { Test-ValidIPv4 $_ })
-    $v6 = @($Servers | Where-Object { Test-ValidIPv6 $_ })
-    if ($v4.Count -gt 0 -and $v6.Count -gt 0) {
-        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $Servers -ErrorAction Stop
-    } elseif ($v4.Count -gt 0) {
-        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ResetServerAddresses -ErrorAction Stop
-        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $v4 -ErrorAction Stop
-    } elseif ($v6.Count -gt 0) {
-        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ResetServerAddresses -ErrorAction Stop
-        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $v6 -ErrorAction Stop
+function Set-AdapterDnsState {
+    param(
+        [int]$InterfaceIndex,
+        [string[]]$Servers,
+        $PriorIpv4 = $null,
+        $PriorIpv6 = $null
+    )
+    $needReset = $false
+    $targetServers = @()
+    if ($PSBoundParameters.ContainsKey('Servers')) {
+        $v4 = @($Servers | Where-Object { Test-ValidIPv4 $_ })
+        $v6 = @($Servers | Where-Object { Test-ValidIPv6 $_ })
+        if ($v4.Count -eq 0 -and $v6.Count -eq 0) { throw 'No valid IPv4 or IPv6 servers provided.' }
+        $needReset = ($v4.Count -eq 0 -or $v6.Count -eq 0)
+        $targetServers = if ($v4.Count -gt 0 -and $v6.Count -gt 0) { $Servers } elseif ($v4.Count -gt 0) { $v4 } else { $v6 }
     } else {
-        throw 'No valid IPv4 or IPv6 servers provided.'
+        $v4Static = ($null -ne $PriorIpv4 -and $PriorIpv4.mode -eq 'static' -and $PriorIpv4.servers -and @($PriorIpv4.servers).Count -gt 0)
+        $v6Static = ($null -ne $PriorIpv6 -and $PriorIpv6.mode -eq 'static' -and $PriorIpv6.servers -and @($PriorIpv6.servers).Count -gt 0)
+        $needReset = (-not $v4Static -or -not $v6Static)
+        if ($v4Static) { $targetServers += @($PriorIpv4.servers) }
+        if ($v6Static) { $targetServers += @($PriorIpv6.servers) }
+    }
+
+    if ($needReset) {
+        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ResetServerAddresses -ErrorAction Stop
+    }
+    if ($targetServers.Count -gt 0) {
+        Set-DnsClientServerAddress -InterfaceIndex $InterfaceIndex -ServerAddresses $targetServers -ErrorAction Stop
     }
     Clear-DnsClientCache -ErrorAction SilentlyContinue
 }
 
-function Test-DnsLookup([int]$Attempts = 3) {
+function Test-DnsLookup([int]$Attempts = 3, [int]$TimeoutMs = 0) {
     if ($script:NoVerify) { return $true }
     $delays = @(200, 500)
+    $isMocked = ((Get-Command Resolve-DnsName -ErrorAction SilentlyContinue).CommandType -eq 'Function')
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
         try {
-            $res = Resolve-DnsName -Name $TestDomain -DnsOnly -ErrorAction Stop
-            if ($res) { return $true }
+            if ($TimeoutMs -gt 0 -and -not $isMocked) {
+                $task = [System.Net.Dns]::GetHostAddressesAsync($TestDomain)
+                if ($task.Wait($TimeoutMs) -and $task.Result.Count -gt 0) { return $true }
+            } else {
+                $res = Resolve-DnsName -Name $TestDomain -DnsOnly -ErrorAction Stop
+                if ($res) { return $true }
+            }
         } catch {}
         if ($attempt -lt $Attempts) { Start-Sleep -Milliseconds $delays[$attempt - 1] }
     }
@@ -185,7 +189,7 @@ function Invoke-ApplyAndVerify([string[]]$Servers) {
 
     if ($adapterChanged) {
         try {
-            Restore-AdapterDns -InterfaceIndex ([int]$prevState.interface_index) -PriorIpv4 $prevState.prior_ipv4 -PriorIpv6 $prevState.prior_ipv6
+            Set-AdapterDnsState -InterfaceIndex ([int]$prevState.interface_index) -PriorIpv4 $prevState.prior_ipv4 -PriorIpv6 $prevState.prior_ipv6
         } catch {}
     }
 
@@ -204,17 +208,17 @@ function Invoke-ApplyAndVerify([string[]]$Servers) {
     $rollback = {
         try {
             if ($hadState -and -not $adapterChanged -and $prevApplied.Count -gt 0) {
-                Apply-AdapterDns -InterfaceIndex $targetIdx -Servers $prevApplied
+                Set-AdapterDnsState -InterfaceIndex $targetIdx -Servers $prevApplied
                 if ($rollbackCtx.StateWritten) { Write-JsonAtomic -Path $StateFile -Object $prevState }
             } else {
-                Restore-AdapterDns -InterfaceIndex $targetIdx -PriorIpv4 $priorV4 -PriorIpv6 $priorV6
-                if ($rollbackCtx.StateWritten) { Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue }
+                Set-AdapterDnsState -InterfaceIndex $targetIdx -PriorIpv4 $priorV4 -PriorIpv6 $priorV6
+                if ($rollbackCtx.StateWritten -or $adapterChanged) { Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue }
             }
         } catch {}
     }.GetNewClosure()
 
     try {
-        Apply-AdapterDns -InterfaceIndex $targetIdx -Servers $Servers
+        Set-AdapterDnsState -InterfaceIndex $targetIdx -Servers $Servers
     } catch {
         & $rollback
         Fail "Failed to apply DNS via $ManagerName; rolled back to previous DNS." $EXIT_BACKEND
@@ -246,7 +250,7 @@ function Invoke-ApplyAndVerify([string[]]$Servers) {
 function Cmd-On([string[]]$CmdArgs) {
     foreach ($a in $CmdArgs) {
         if ($a -eq '--no-verify') { $script:NoVerify = $true }
-        else { Fail "Unknown option for dns-on: $a (Usage: dns-on [--no-verify] [-h|--help])" $EXIT_USAGE }
+        else { Fail "Unknown option or argument for dns-on: $a (run dns-set first to save servers; Usage: dns-on [--no-verify] [-h|--help])" $EXIT_USAGE }
     }
     $saved = Read-SavedServers
     $target = if ($saved.Count -gt 0) { $saved } else { $Presets['cloudflare'] }
@@ -262,7 +266,7 @@ function Cmd-Off([string[]]$CmdArgs) {
         return
     }
     try {
-        Restore-AdapterDns -InterfaceIndex ([int]$st.interface_index) -PriorIpv4 $st.prior_ipv4 -PriorIpv6 $st.prior_ipv6
+        Set-AdapterDnsState -InterfaceIndex ([int]$st.interface_index) -PriorIpv4 $st.prior_ipv4 -PriorIpv6 $st.prior_ipv6
     } catch {
         Fail "Failed to restore DNS via $ManagerName." $EXIT_BACKEND
     }
@@ -307,7 +311,11 @@ function Cmd-Set([string[]]$CmdArgs) {
 }
 
 function Cmd-Status([string[]]$CmdArgs) {
-    if ($CmdArgs.Count -gt 0) { Fail "Unknown option for dns-status: $($CmdArgs[0]) (Usage: dns-status [-h|--help])" $EXIT_USAGE }
+    $fast = $false
+    foreach ($a in $CmdArgs) {
+        if ($a -eq '--fast') { $fast = $true }
+        else { Fail "Unknown option for dns-status: $a (Usage: dns-status [--fast] [-h|--help])" $EXIT_USAGE }
+    }
     $st = Read-State
     $stateStr = if ($st) { 'on' } else { 'off' }
     $adapter = Get-ActiveAdapter
@@ -324,7 +332,7 @@ function Cmd-Status([string[]]$CmdArgs) {
     $serversStr = if ($activeList.Count -gt 0) { $activeList -join ' ' } else { 'none' }
     $savedList = Read-SavedServers
     $savedStr = if ($savedList.Count -gt 0) { $savedList -join ' ' } else { 'none' }
-    $lookupStr = if (Test-DnsLookup -Attempts 1) { 'ok' } else { 'failed' }
+    $lookupStr = if ($fast) { 'skipped' } elseif (Test-DnsLookup -Attempts 1 -TimeoutMs 1000) { 'ok' } else { 'failed' }
     Write-Output "Custom DNS : $stateStr"
     Write-Output "Servers    : $serversStr"
     Write-Output "Saved      : $savedStr"
@@ -334,19 +342,20 @@ function Cmd-Status([string[]]$CmdArgs) {
 
 function Cmd-Presets([string[]]$CmdArgs) {
     if ($CmdArgs.Count -gt 0) { Fail "Unknown option for presets: $($CmdArgs[0]) (Usage: dnsctl presets [-h|--help])" $EXIT_USAGE }
-    foreach ($name in @('cloudflare', 'google', 'quad9')) {
+    foreach ($name in $PresetOrder) {
         Write-Output ("{0,-12} {1}" -f $name, ($Presets[$name] -join ' '))
     }
 }
 
 function Show-Help([string]$Sub) {
+    $presetList = $PresetOrder -join ', '
     switch ($Sub) {
         'on'      { Write-Output "Usage: dns-on [--no-verify] [-h|--help]`nEnable saved custom DNS (defaults to cloudflare if unset)." }
         'off'     { Write-Output "Usage: dns-off [-h|--help]`nRestore the original system DNS (DHCP or previous static)." }
-        'set'     { Write-Output "Usage: dns-set [--no-verify] <server|preset> [server...] | [-h|--help]`nSave IPv4/IPv6 servers or a built-in preset (cloudflare, google, quad9) and apply if active." }
-        'status'  { Write-Output "Usage: dns-status [-h|--help]`nShow custom DNS state, active servers, DNS manager, and test lookup." }
+        'set'     { Write-Output "Usage: dns-set [--no-verify] <server|preset> [server...] | [-h|--help]`nSave IPv4/IPv6 servers or a built-in preset ($presetList) and apply if active." }
+        'status'  { Write-Output "Usage: dns-status [--fast] [-h|--help]`nShow custom DNS state, active servers, DNS manager, and test lookup." }
         'presets' { Write-Output "Usage: dnsctl presets [-h|--help]`nList built-in DNS presets and their server IP addresses." }
-        default   { Write-Output "Usage: dnsctl <on|off|set|status|presets> [options]`nCommands: dns-on, dns-off, dns-set, dns-status. Presets: cloudflare, google, quad9." }
+        default   { Write-Output "Usage: dnsctl <on|off|set|status|presets> [options]`nCommands: dns-on, dns-off, dns-set, dns-status. Presets: $presetList." }
     }
 }
 

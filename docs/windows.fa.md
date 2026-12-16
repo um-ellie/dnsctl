@@ -1,125 +1,122 @@
-[English](windows.md) | **فارسی** | [← بازگشت به README](../README.fa.md)
-
 <div dir="rtl">
+
+[English](windows.md) | **فارسی** | [بازگشت به README](../README.fa.md)
 
 # dnsctl — راهنمای کامل ویندوز ۱۱
 
-این سند رفتار دقیق `dnsctl` در ویندوز ۱۱ را کاملاً منطبق بر کدهای `install`، `windows/install.ps1`، `windows/uninstall.ps1`، `windows/wrappers/dnsctl.cmd` و `windows/bin/dnsctl.ps1` توضیح می‌دهد.
+این مستند رفتار دقیق `dnsctl` را در ویندوز ۱۱ مستقیماً بر اساس کدهای `install`، `windows/install.ps1`، `windows/uninstall.ps1`، `windows/wrappers/dnsctl.cmd` و `windows/bin/dnsctl.ps1` توضیح می‌دهد.
 
 ## ۱. اجزای برنامه
 
-</div>
-
-| Component | Role |
+| بخش | نقش |
 | --- | --- |
-| `install` | اسکریپت نصب یکپارچه: در CMD/PowerShell یا Git Bash (`MINGW*`/`MSYS*`/`CYGWIN*`)، اسکریپت `windows/install.ps1` را به‌صورت محلی یا از اینترنت اجرا می‌کند. |
-| `windows/install.ps1` | فایل‌های `dnsctl.ps1`، `uninstall.ps1` و `dnsctl.cmd` را در `%LocalAppData%\dnsctl` کپی می‌کند، میانبرهای `dns-on.cmd`، `dns-off.cmd`، `dns-set.cmd` و `dns-status.cmd` را می‌سازد و مسیر `%LocalAppData%\dnsctl\bin` را به `PATH` کاربر اضافه می‌کند. |
-| `windows/wrappers/dnsctl.cmd` | فایل `.cmd` سبک برای اجرای `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0dnsctl.ps1" %*`. |
-| `windows/bin/dnsctl.ps1` | اسکریپت اصلی PowerShell (`$ErrorActionPreference = 'Stop'`). مدیریت UAC، قفل `Global\dnsctl.lock`، انتخاب آداپتور فعال، snapshot/restore مجزای IPv4/IPv6 و تست DNS را انجام می‌دهد. |
-| `windows/uninstall.ps1` | در صورت وجود `state.json` ابتدا `dnsctl.ps1 off` را اجرا می‌کند، مسیر را از `PATH` کاربر برمی‌دارد و پوشه‌های `%LocalAppData%\dnsctl` و `%ProgramData%\dnsctl` را پاک می‌کند. |
+| `install` | راه‌انداز چندسکویی: در Command Prompt/PowerShell (از طریق `curl.exe ... -o "%TEMP%\dnsctl-install.cmd"`) یا Git Bash، اسکریپت محلی `windows/install.ps1` را اجرا می‌کند یا آن را از اینترنت دانلود و با `powershell.exe` اجرا می‌کند. |
+| `windows/install.ps1` | فایل‌های `dnsctl.ps1`، `uninstall.ps1` و `dnsctl.cmd` را در `%LocalAppData%\dnsctl` کپی می‌کند، فایل‌های `dns-on.cmd`، `dns-off.cmd`، `dns-set.cmd` و `dns-status.cmd` را می‌سازد و `%LocalAppData%\dnsctl\bin` را به `PATH` کاربر اضافه می‌کند. |
+| `windows/wrappers/dnsctl.cmd` | راه‌انداز سبک `.cmd` که `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0dnsctl.ps1" %*` را اجرا می‌کند. |
+| `windows/bin/dnsctl.ps1` | اسکریپت اصلی PowerShell (`$ErrorActionPreference = 'Stop'`). ارتقای سطح دسترسی UAC، قفل `Global\dnsctl.lock` Mutex، انتخاب آداپتور مسیر پیش‌فرض، ثبت و بازگردانی مجزای IPv4/IPv6 (`Set-AdapterDnsState`) و راستی‌آزمایی DNS را انجام می‌دهد. |
+| `windows/uninstall.ps1` | در صورت وجود `state.json` ابتدا `dnsctl.ps1 off` را اجرا می‌کند، `%LocalAppData%\dnsctl\bin` را از `PATH` کاربر حذف می‌کند و پوشه‌های `%LocalAppData%\dnsctl` و `%ProgramData%\dnsctl` را پاک می‌کند. |
 
-<div dir="rtl">
-
-## ۲. عملکرد گام‌به‌گام
+## ۲. رفتار گام‌به‌گام
 
 ### نصب و به‌روزرسانی
-۱. پوشه `%LocalAppData%\dnsctl\bin` (یا `$env:DNSCTL_INSTALL_DIR\bin`) ساخته می‌شود.
-۲. فایل‌های `dnsctl.ps1`، `uninstall.ps1`، `dnsctl.cmd` و میانبرهای `dns-on.cmd`، `dns-off.cmd`، `dns-set.cmd` و `dns-status.cmd` در آن قرار می‌گیرند.
-۳. مسیر `%LocalAppData%\dnsctl\bin` به متغیر `Path` کاربر (`HKCU\Environment\Path`) اضافه می‌شود (مگر `DNSCTL_SKIP_PATH=1`).
-۴. برای **به‌روزرسانی**، اجرای دوباره `windows\install.ps1` اسکریپت‌ها را به‌روزرسانی می‌کند و فایل‌های `config.json` و `state.json` را دست‌نخورده نگه می‌دارد.
+۱. پوشه `%LocalAppData%\dnsctl\bin` (یا `$env:DNSCTL_INSTALL_DIR\bin`) را می‌سازد.
+۲. فایل‌های `dnsctl.ps1`، `uninstall.ps1` و `dnsctl.cmd` را نصب و فایل‌های `dns-on.cmd`، `dns-off.cmd`، `dns-set.cmd` و `dns-status.cmd` را تولید می‌کند.
+۳. مسیر `%LocalAppData%\dnsctl\bin` را به متغیر محیطی `Path` کاربر (`HKCU\Environment\Path`) اضافه می‌کند (مگر `DNSCTL_SKIP_PATH=1` باشد).
+۴. به‌روزرسانی مشابه نصب مجدد است: اجرای دوباره `windows\install.ps1` اسکریپت‌ها را جایگزین می‌کند بدون آن‌که `%ProgramData%\dnsctl\config.json` یا `state.json` تغییر کنند.
 
 ### انتخاب آداپتور فعال (`Get-ActiveAdapter`)
-۱. مسیر پیش‌فرض `0.0.0.0/0` (و در نبود آن `::/0`) را با `Get-NetRoute` می‌گیرد.
-۲. به آداپتورهایی فیلتر می‌کند که وضعیت آن‌ها `Up` باشد (`Get-NetAdapter`).
-۳. آداپتوری را انتخاب می‌کند که کمترین مقدار `RouteMetric + InterfaceMetric` را دارد.
+۱. مسیر پیش‌فرض `0.0.0.0/0` را با `Get-NetRoute` می‌خواند (در نبود IPv4 به `'::/0'` برمی‌گردد).
+۲. به آداپتورهایی با `Status -eq 'Up'` محدود می‌کند.
+۳. آداپتوری با کمترین `RouteMetric + InterfaceMetric` را برمی‌گزیند (`Select-Object -First 1`).
 
-### دستور `dns-set [--no-verify] <server|preset> [server...]`
-۱. اگر دسترسی Administrator نباشد پنجره UAC (`Invoke-Elevated`) را باز می‌کند و قفل `Global\dnsctl.lock` را می‌گیرد.
-۲. ورودی را اعتبارسنجی می‌کند (`cloudflare`، `google`، `quad9` یا IPv4/IPv6 معتبر).
+### `dns-set [--no-verify] <server|preset> [server...]`
+۱. در صورت نداشتن دسترسی Administrator (و نبود `DNSCTL_SKIP_ELEVATION=1`) پنجره UAC را باز می‌کند و قفل `Global\dnsctl.lock` Mutex را می‌گیرد.
+۲. ورودی‌ها را اعتبارسنجی می‌کند: یک نام پیش‌تنظیم (`cloudflare`، `google`، `quad9`) یا نشانی‌های معتبر IPv4/IPv6.
 ۳. فایل `%ProgramData%\dnsctl\state.json` را بررسی می‌کند:
-   - اگر **فعال** باشد: سرورهای جدید را اعمال کرده، با `Resolve-DnsName` تست می‌کند (مگر `--no-verify`) و `state.json` را به‌روز می‌کند. در صورت خطا به حالت قبلی برمی‌گردد.
-   - اگر **غیرفعال** باشد: آداپتور را تغییر نمی‌دهد.
-۴. تنظیمات `{ "servers": [...] }` را به‌صورت اتمی در `%ProgramData%\dnsctl\config.json` ذخیره می‌کند.
+   - اگر **روشن** باشد: سرورهای جدید را با `Set-AdapterDnsState` اعمال و راستی‌آزمایی می‌کند (مگر با `--no-verify`) و `state.json` را به‌روز می‌کند. در صورت خطا به `applied_servers` یا `prior_ipv4`/`prior_ipv6` برمی‌گردد (و اگر هنگام تغییر آداپتور، آداپتور جدید ناموفق شود، `state.json` را پاک می‌کند).
+   - اگر **خاموش** باشد: تغییری روی آداپتور اعمال نمی‌کند.
+۴. فایل `{ "servers": [...] }` را به‌صورت اتمیک در `%ProgramData%\dnsctl\config.json` می‌نویسد. در صورت خطای نوشتن پس از اعمال DNS، بازگشت خودکار اجرا و با کد `10` خارج می‌شود.
 
-### دستور `dns-on [--no-verify]`
-۱. دسترسی Administrator (در صورت نیاز با UAC) و قفل `Global\dnsctl.lock` را می‌گیرد.
-۲. فایل `config.json` را می‌خواند (در نبود یا خرابی، از `cloudflare` یعنی `1.1.1.1` و `1.0.0.1` استفاده می‌کند).
-۳. وضعیت قبلی IPv4 و IPv6 را (`Get-AdapterDnsSnapshot`) از رجیستری TCP/IP ویندوز ذخیره می‌کند.
-۴. سرورها را با `Set-DnsClientServerAddress` اعمال می‌کند (اگر فقط IPv4 یا فقط IPv6 داده شده باشد، ابتدا با `-ResetServerAddresses` خانواده دیگر را پاک می‌کند تا DNS قدیمی نشت نکند) و کش DNS را با `Clear-DnsClientCache` خالی می‌کند.
-۵. تا ۳ بار با مکث تدریجی (`200ms` و `500ms`) دستور `Resolve-DnsName -Name $TestDomain -DnsOnly` را اجرا می‌کند (مگر `--no-verify`).
-۶. فایل `state.json` را به‌صورت اتمی می‌نویسد (در صورت خطا، تغییرات آداپتور را برمی‌گرداند).
+### `dns-on [--no-verify]`
+۱. هرگونه آرگومان موضعی (مانند IP) را با کد `1` رد کرده و یادآوری می‌کند ابتدا `dns-set` را اجرا کنید.
+۲. در صورت نیاز با UAC دسترسی می‌گیرد و قفل `Global\dnsctl.lock` Mutex را می‌گیرد.
+۳. فایل `%ProgramData%\dnsctl\config.json` را می‌خواند (در نبود یا خرابی فایل، از `cloudflare`: `1.1.1.1`, `1.0.0.1` استفاده می‌کند).
+۴. اگر `state.json` مربوط به آداپتور دیگری غیر از آداپتور فعال فعلی باشد، ابتدا آداپتور قبلی را بازگردانی می‌کند.
+۵. وضعیت قبلی IPv4 و IPv6 را (`Get-AdapterDnsSnapshot`) از کلیدهای رجیستری TCP/IP (`Tcpip` و `Tcpip6` مقدار `NameServer` و در صورت نیاز `Get-DnsClientServerAddress`) ذخیره می‌کند.
+۶. سرورها را با `Set-AdapterDnsState` اعمال کرده (در صورت تک‌خانواده بودن، ابتدا `-ResetServerAddresses` اجرا می‌شود تا تنظیمات قدیمی خانواده دیگر باقی نماند) و `Clear-DnsClientCache` را فراخوانی می‌کند.
+۷. تا ۳ بار (`200ms` و `500ms` مکث) از طریق `Resolve-DnsName -Name $TestDomain -DnsOnly` بررسی می‌کند (مگر `--no-verify` داده شده باشد).
+۸. فایل `state.json` را به‌صورت اتمیک می‌نویسد (در صورت خطای نوشتن یا خطای lookup، DNS آداپتور بازگردانی و در صورت شکست تغییر آداپتور، `state.json` پاک می‌شود).
 
-### دستور `dns-off`
-۱. دسترسی Administrator و قفل `Global\dnsctl.lock` را می‌گیرد.
-۲. اگر `state.json` نباشد، پیام می‌دهد و با کد `0` خارج می‌شود.
-۳. تابع `Restore-AdapterDns` را اجرا می‌کند: اگر هر یک از `prior_ipv4` یا `prior_ipv6` در حالت `dhcp` بوده باشد ابتدا `-ResetServerAddresses` را صدا می‌زند و سپس تنظیمات `static` هر خانواده را بازمی‌گرداند، کش DNS را پاک می‌کند و `state.json` را حذف می‌کند.
+### `dns-off`
+۱. در صورت نیاز با UAC دسترسی و قفل `Global\dnsctl.lock` Mutex را می‌گیرد.
+۲. فایل `state.json` را می‌خواند. اگر غیرفعال باشد، پیام `Custom DNS is already off` چاپ و با کد `0` خارج می‌شود.
+۳. با فراخوانی `Set-AdapterDnsState`، اگر هر یک از `prior_ipv4` یا `prior_ipv6` در حالت `dhcp` بوده باشد ابتدا `-ResetServerAddresses` را اجرا، سپس سرورهای `static` قبلی را بازگردانی و کش DNS را پاک می‌کند.
+۴. فایل `%ProgramData%\dnsctl\state.json` را حذف می‌کند.
 
-### دستورات `dns-status` و `dnsctl presets`
-- `dns-status`: نیازی به Administrator یا Mutex ندارد. ۴ خط چاپ می‌کند: وضعیت (`on`/`off`)، سرورها، مدیر (`Windows-DnsClient` یا `unknown`) و نتیجه تست `Lookup`.
-- `dnsctl presets`: نیازی به Administrator ندارد و لیست presetها را نمایش می‌دهد.
+### `dns-status [--fast]` و `dnsctl presets`
+- `dns-status [--fast]`: نیازی به Administrator یا Mutex ندارد و ۵ خط چاپ می‌کند:
+  ۱. `Custom DNS` (`on` / `off`)
+  ۲. `Servers` (از `state.json` یا `Get-DnsClientServerAddress`، یا `none`)
+  ۳. `Saved` (از `config.json` یا `none`)
+  ۴. `Manager` (`Windows-DnsClient` یا `unknown`)
+  ۵. `Lookup` (`ok` / `failed` با مهلت محدود به `1000ms` از طریق `[System.Net.Dns]::GetHostAddressesAsync`، یا `skipped` در صورت استفاده از `--fast`)
+- `dnsctl presets`: نیازی به Administrator ندارد و `cloudflare`، `google` و `quad9` را نمایش می‌دهد.
 
-## ۳. متغیرهای محیطی و فلگ‌ها
+## ۳. متغیرهای محیطی و گزینه‌ها
 
-</div>
-
-| Name | Default | Purpose |
+| نام | پیش‌فرض | کاربرد |
 | --- | --- | --- |
-| `DNSCTL_INSTALL_DIR` | `%LocalAppData%\dnsctl` | مسیر نصب و حذف برنامه |
-| `DNSCTL_DATA_DIR` | `%ProgramData%\dnsctl` | مسیر ذخیره `config.json` و `state.json` |
-| `DNSCTL_TEST_DOMAIN` | `example.com` | دامنه تست اتصال DNS |
-| `DNSCTL_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/main` | آدرس پایه دانلود در `install.ps1` |
-| `DNSCTL_SKIP_PATH` | *(unset)* | مقدار `1` تغییر `PATH` کاربر را غیرفعال می‌کند |
-| `DNSCTL_SKIP_ELEVATION` | *(unset)* | مقدار `1` پنجره UAC را غیرفعال می‌کند (برای تست) |
-| `--no-verify` | *(off)* | رد کردن تست `Resolve-DnsName` در `dns-on` و `dns-set` |
+| `DNSCTL_INSTALL_DIR` | `%LocalAppData%\dnsctl` | مسیر نصب/حذف برنامه |
+| `DNSCTL_DATA_DIR` | `%ProgramData%\dnsctl` | پوشه نگهداری `config.json` و `state.json` |
+| `DNSCTL_TEST_DOMAIN` | `example.com` | دامنه مورد استفاده برای تست lookup |
+| `DNSCTL_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/main` | نشانی پایه برای دانلود از راه دور `install.ps1` |
+| `DNSCTL_SKIP_PATH` | *(تنظیم‌نشده)* | مقدار `1` از تغییر `PATH` کاربر جلوگیری می‌کند |
+| `DNSCTL_SKIP_ELEVATION` | *(تنظیم‌نشده)* | مقدار `1` ارتقای UAC را رد می‌کند (برای تست‌ها) |
+| `--no-verify` | *(غیرفعال)* | رد کردن بررسی lookup در `dns-on` و `dns-set` |
+| `--fast` | *(غیرفعال)* | رد کردن تست `1000ms` در `dns-status` (`Lookup     : skipped`) |
 
-<div dir="rtl">
+## ۴. فایل‌ها، پوشه‌ها و کلیدهای رجیستری لمس‌شده
 
-## ۴. جدول فایل‌ها، پوشه‌ها و کلیدهای رجیستری لمس‌شده
-
-</div>
-
-| Path | Action | Purpose | When It Happens |
+| مسیر | عملیات | کاربرد | زمان انجام |
 | --- | --- | --- | --- |
-| `%LocalAppData%\dnsctl\bin\` | Create / Delete | محل نگهداری `dnsctl.ps1` و فایل‌های `.cmd` | ایجاد در `install.ps1`؛ حذف در `uninstall.ps1` |
-| `%LocalAppData%\dnsctl\uninstall.ps1` | Create / Delete | اسکریپت حذف برنامه | ایجاد در `install.ps1`؛ حذف در `uninstall.ps1` |
-| `%ProgramData%\dnsctl\config.json` | Create / Read / Overwrite / Delete | ذخیره سرورهای منتخب کاربر | نوشتن در `dns-set`؛ خواندن در `dns-on`؛ حذف در `uninstall.ps1` |
-| `%ProgramData%\dnsctl\state.json` | Create / Read / Delete | ذخیره وضعیت فعال و snapshot قبلی IPv4/IPv6 | ایجاد در `dns-on`/`dns-set`؛ حذف در `dns-off` یا `uninstall.ps1` |
-| `%ProgramData%\dnsctl\*.tmp.<guid>` | Create / Rename / Delete | فایل موقت نوشتن اتمی JSON | هنگام `Write-JsonAtomic` |
-| `%TEMP%\dnsctl-out-*.txt`, `dnsctl-err-*.txt`, `dnsctl-code-*.txt` | Create / Read / Delete | انتقال خروجی stdout/stderr و کد خروج هنگام UAC | هنگام `Invoke-Elevated`؛ پاک‌سازی در `finally` |
-| `HKCU\Environment\Path` | Read / Modify | افزودن یا حذف `%LocalAppData%\dnsctl\bin` از `PATH` کاربر | هنگام `install.ps1` / `uninstall.ps1` |
-| `HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip[6]\Parameters\Interfaces\<GUID>` | Read (و تغییر غیرمستقیم توسط `Set-DnsClientServerAddress`) | خواندن `NameServer` برای تشخیص DHCP در برابر Static | هنگام `Get-AdapterDnsSnapshot` در `dns-on` |
+| `%LocalAppData%\dnsctl\bin\` | ایجاد / حذف | نگهداری `dnsctl.ps1` و فایل‌های `.cmd` | ایجاد در `install.ps1`؛ حذف در `uninstall.ps1` |
+| `%LocalAppData%\dnsctl\uninstall.ps1` | ایجاد / حذف | اسکریپت حذف نصب | ایجاد در `install.ps1`؛ حذف در `uninstall.ps1` |
+| `%ProgramData%\dnsctl\config.json` | ایجاد / خواندن / بازنویسی / حذف | ذخیره `{ "servers": [...] }` | نوشتن در `dns-set`؛ خواندن در `dns-on` و `dns-status`؛ حذف در `uninstall.ps1` |
+| `%ProgramData%\dnsctl\state.json` | ایجاد / خواندن / حذف | نگهداری وضعیت فعال + پشتیبان `prior_ipv4` / `prior_ipv6` | ایجاد در `dns-on`/`dns-set`؛ حذف در `dns-off`، خطای تغییر آداپتور یا `uninstall.ps1` |
+| `%ProgramData%\dnsctl\*.tmp.<guid>` | ایجاد / تغییر نام / حذف | فایل موقت نوشتن اتمیک JSON | حین `Write-JsonAtomic` |
+| `%TEMP%\dnsctl-out-*.txt`, `dnsctl-err-*.txt`, `dnsctl-code-*.txt` | ایجاد / خواندن / حذف | انتقال stdout، stderr و exit code از فرایند UAC | حین `Invoke-Elevated`؛ حذف در `finally` |
+| `HKCU\Environment\Path` | خواندن / تغییر | افزودن یا حذف `%LocalAppData%\dnsctl\bin` در `PATH` کاربر | `install.ps1` و `uninstall.ps1` |
+| `HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip[6]\Parameters\Interfaces\<GUID>` | خواندن (تغییر غیرمستقیم توسط `Set-DnsClientServerAddress`) | تشخیص DHCP یا استاتیک بودن DNS پیشین | `Get-AdapterDnsSnapshot` در `dns-on` |
 
-<div dir="rtl">
+## ۵. تغییرات سیستم‌عامل و سطح دسترسی
 
-## ۵. تغییرات سیستم‌عامل و نیازمندی دسترسی
-
-- **نیازمند Administrator (UAC)**: دستورات `dns-on`، `dns-off` و `dns-set` (به‌صورت خودکار پنجره UAC را با `-EncodedCommand` باز می‌کنند).
-- **بدون نیاز به Administrator**: نصب با `install.ps1` (در پروفایل کاربر)، `dns-status`، `dnsctl presets` و `--help`.
-- **سرویس‌ها و کش**: هیچ سرویس ویندوزی نصب نمی‌شود؛ در اعمال و بازگردانی، `Clear-DnsClientCache` اجرا می‌شود.
-- **Mutex**: از `Global\dnsctl.lock` برای جلوگیری از اجرای هم‌زمان استفاده می‌کند.
+- **نیازمند Administrator / UAC**: دستورات `dns-on`، `dns-off` و `dns-set` (به‌طور خودکار با `Start-Process -Verb RunAs -EncodedCommand` درخواست دسترسی می‌دهند).
+- **بدون نیاز به Administrator**: `install.ps1` (نصب در سطح کاربر در `%LocalAppData%` و `PATH` کاربر)، `dns-status`، `dnsctl presets` و `--help`.
+- **سرویس‌ها و کش**: هیچ سرویس ویندوزی نصب نمی‌شود. هنگام اعمال و بازگردانی، `Clear-DnsClientCache` اجرا می‌شود.
+- **Mutex**: در دستورات تغییردهنده، قفل `Global\dnsctl.lock` گرفته می‌شود.
 
 ## ۶. ماندگاری پس از ریبوت، پشتیبان‌گیری و بازگردانی دستی
 
-- **تغییراتی که پس از ریبوت باقی می‌مانند**:
-  - تنظیمات DNS آداپتور ویندوز (اعمال‌شده با `Set-DnsClientServerAddress`) پس از ریبوت نیز باقی می‌مانند تا زمانی که `dns-off` اجرا شود.
-  - فایل‌های `config.json` و `state.json` در `%ProgramData%\dnsctl` باقی می‌مانند تا پس از ری‌استارت هم بتوانید با `dns-off` به تنظیمات دقیق قبلی برگردید.
-- **نکته دسترسی در حذف برنامه**: اسکریپت `windows/uninstall.ps1` پس از اجرای `dnsctl.ps1 off` اقدام به حذف `%ProgramData%\dnsctl` می‌کند و در صورت نبود دسترسی کافی یا لغو UAC، به‌جای سکوت، هشدار واضحی در خروجی خطا نمایش می‌دهد تا پوشه را از ترمینال Administrator پاک کنید.
-- **بازگردانی دستی** (در صورت عدم امکان اجرای `dns-off`):
-  ۱. از مسیر **Settings → Network & internet → <Adapter> → DNS server assignment → Edit** حالت را به **Automatic (DHCP)** یا IP قبلی برگردانید (یا در PowerShell با دسترسی Admin دستور `Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses` را اجرا کنید).
+- **پس از ریبوت ماندگار هستند**:
+  - تنظیمات DNS آداپتور که با `Set-DnsClientServerAddress` اعمال شده تا زمان اجرای `dns-off` باقی می‌مانند.
+  - فایل‌های `%ProgramData%\dnsctl\config.json` و `state.json` باقی می‌مانند تا `dns-off` پس از ری‌استارت هم بتواند تنظیمات قبلی را بازگرداند.
+- **حذف خودکار نیازمند دسترسی بالا**: `windows/uninstall.ps1` تلاش می‌کند `dnsctl.ps1 off` را اجرا و `%ProgramData%\dnsctl` را حذف کند. اگر UAC لغو شود یا دسترسی کافی نباشد، هشداری در stderr چاپ می‌کند تا `%ProgramData%\dnsctl` را به‌صورت دستی از یک ترمینال Administrator پاک کنید.
+- **بازگردانی دستی** (اگر `dns-off` قابل اجرا نباشد):
+  ۱. در **Settings → Network & internet → <Adapter> → DNS server assignment → Edit** مقدار را به **Automatic (DHCP)** یا IPهای استاتیک قبلی برگردانید (یا در PowerShell با دسترسی Administrator دستور `Set-DnsClientServerAddress -InterfaceIndex <idx> -ResetServerAddresses` را اجرا کنید).
   ۲. فایل `%ProgramData%\dnsctl\state.json` را پاک کنید.
 
-## ۷. عیب‌یابی (کدهای خطا)
+## ۷. عیب‌یابی (کدهای خروج)
+
+| کد خروج | پیام خطا / علت | راه‌حل |
+| --- | --- | --- |
+| `1` | `Unknown option...` یا `Unknown command...` | نحو دستور را با `dnsctl --help` بررسی کنید (سرورها را به `dns-set` بدهید، نه `dns-on`). |
+| `2` | `Administrator privileges required (UAC cancelled or unavailable).` | پنجره UAC را تایید کنید یا از ترمینال Administrator اجرا نمایید. |
+| `3` | `No active network adapter with a default route found.` | مطمئن شوید Wi-Fi یا Ethernet متصل (`Status -eq 'Up'`) و دارای مسیر پیش‌فرض است. |
+| `4` | `Invalid DNS IP address or unknown preset...` | از `cloudflare`، `google`، `quad9` یا IPv4/IPv6 معتبر استفاده کنید. |
+| `5` | `No DNS servers specified...` | دست‌کم یک پیش‌تنظیم یا نشانی IP به `dns-set` بدهید. |
+| `6` | `Another dnsctl command is already running.` | منتظر پایان پردازش هم‌زمان دارای قفل `Global\dnsctl.lock` بمانید. |
+| `7` | `Failed to apply/restore DNS via Windows-DnsClient` | وجود آداپتور و دسترسی Administrator را بررسی کنید. |
+| `8` | `DNS lookup check failed (<domain>); rolled back...` | سرورهای هدف نتوانستند `DNSCTL_TEST_DOMAIN` را حل کنند. اتصال را بررسی کنید، `DNSCTL_TEST_DOMAIN` را تغییر دهید یا `--no-verify` بزنید. |
+| `10` | `Failed to write config/state file` | دسترسی و فضای دیسک در `%ProgramData%\dnsctl` را بررسی کنید. |
 
 </div>
-
-| Exit Code | Error / Cause | Resolution |
-| --- | --- | --- |
-| `1` | `Unknown option...` / `Unknown command...` | بررسی دستور با `dnsctl --help` |
-| `2` | `Administrator privileges required (UAC cancelled or unavailable).` | تأیید پنجره UAC یا اجرا در ترمینال Administrator |
-| `3` | `No active network adapter with a default route found.` | اطمینان از اتصال شبکه (`Status -eq 'Up'`) و داشتن Default Gateway |
-| `4` | `Invalid DNS IP address or unknown preset...` | استفاده از `cloudflare`/`google`/`quad9` یا IPv4/IPv6 معتبر |
-| `5` | `No DNS servers specified...` | وارد کردن حداقل یک سرور یا preset در `dns-set` |
-| `6` | `Another dnsctl command is already running.` | صبر تا پایان اجرای هم‌زمان دیگر (`Global\dnsctl.lock`) |
-| `7` | `Failed to apply/restore DNS via Windows-DnsClient` | بررسی وجود آداپتور و دسترسی Administrator |
-| `8` | `DNS lookup check failed (<domain>); rolled back...` | عدم پاسخ‌دهی DNS جدید به `DNSCTL_TEST_DOMAIN`؛ بررسی اتصال، تغییر `DNSCTL_TEST_DOMAIN` یا استفاده از `--no-verify` |
-| `10` | `Failed to write config/state file` | بررسی فضای دیسک و دسترسی نوشتن در `%ProgramData%\dnsctl` |

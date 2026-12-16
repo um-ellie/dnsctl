@@ -498,6 +498,71 @@ EOF
     elapsed=$((t1 - t0))
     assert_eq "$rc" "8" "systemd-resolved lookup failure exits 8"
     assert_eq "$((elapsed < 4))" "1" "lookup failure backoff completes in under 4s (took ${elapsed}s)"
+
+    # 7. dns-on rejects positional server arguments (separate from dns-set)
+    rc=0; run_in_env "$tdir" dns-on 9.9.9.9 2>/dev/null || rc=$?
+    assert_eq "$rc" "1" "dns-on rejects positional server argument with exit 1"
+
+    # 8. dns-status --fast skips lookup
+    out="$(MOCK_NM_STATE=stopped run_in_env "$tdir" dns-status --fast)"
+    assert_contains "$out" "Lookup     : skipped" "dns-status --fast reports Lookup : skipped"
+
+    # 9. systemd-resolved route switch reverts old interface and applies to new interface
+    cat > "$tdir/bin/resolvectl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+STATE="${DNSCTL_ROOT}/run/mock_resolvectl_dns"
+REVERT_LOG="${DNSCTL_ROOT}/run/mock_resolvectl_reverts"
+case "${1:-}" in
+    status) exit 0 ;;
+    dns) shift; iface="$1"; shift; echo "$iface:$*" > "$STATE"; exit 0 ;;
+    revert) echo "$2" >> "$REVERT_LOG"; rm -f "$STATE"; exit 0 ;;
+    query) [ "${MOCK_LOOKUP_FAIL:-0}" = "1" ] && exit 1; exit 0 ;;
+esac
+EOF
+    chmod +x "$tdir/bin/resolvectl"
+    MOCK_NM_STATE=stopped run_in_env "$tdir" dns-on >/dev/null
+    cat > "$tdir/bin/ip" <<'EOF'
+#!/usr/bin/env bash
+echo "default via 192.168.1.1 dev wlan0 proto dhcp"
+EOF
+    chmod +x "$tdir/bin/ip"
+    MOCK_NM_STATE=stopped run_in_env "$tdir" dns-set 8.8.8.8 >/dev/null
+    assert_contains "$(cat "$tdir/root/run/mock_resolvectl_reverts")" "eth0" "systemd-resolved route switch reverts old eth0"
+    assert_contains "$(cat "$tdir/root/run/dnsctl.resolved.state")" "INTERFACE=wlan0" "systemd-resolved route switch updates state to wlan0"
+    MOCK_NM_STATE=stopped run_in_env "$tdir" dns-off >/dev/null
+}
+
+test_resolver_and_signal_rollback() {
+    local tdir rc=0
+    tdir="$(setup_env res_sig)"
+
+    # verify_lookup must not bypass system resolver via dig @$server
+    cat > "$tdir/bin/dig" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "$tdir/bin/dig"
+    rc=0; MOCK_LOOKUP_FAIL=1 run_in_env "$tdir" dns-on 2>/dev/null || rc=$?
+    assert_eq "$rc" "8" "verify_lookup catches broken system resolver even when dig succeeds"
+    rm -f "$tdir/bin/dig"
+
+    # SIGTERM during cmd_set config write rolls back active DNS
+    run_in_env "$tdir" dns-set 1.1.1.1 >/dev/null
+    run_in_env "$tdir" dns-on >/dev/null
+    cat > "$tdir/bin/mktemp" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == *dnsctl.conf.* ]]; then
+    kill -TERM "$PPID"
+    sleep 1
+fi
+exec /usr/bin/mktemp "$@"
+EOF
+    chmod +x "$tdir/bin/mktemp"
+    rc=0; run_in_env "$tdir" dns-set 8.8.8.8 2>/dev/null || rc=$?
+    rm -f "$tdir/bin/mktemp"
+    assert_eq "$rc" "9" "SIGTERM during cmd_set config write exits 9"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dnsctl")" "1.1.1.1" "SIGTERM during cmd_set config write rolls back active DNS to 1.1.1.1"
 }
 
 test_set_and_validation
@@ -510,6 +575,7 @@ test_nonroot_status_sbin_path
 test_elevation_nomgr_help
 test_install_uninstall
 test_hardening_and_optimizations
+test_resolver_and_signal_rollback
 
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

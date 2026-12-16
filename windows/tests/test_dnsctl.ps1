@@ -212,6 +212,36 @@ Write-Output `$script:LookupCalls
     $lookupCount = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $statusLookupScript 2>&1 | Out-String).Trim()
     Assert-Eq $lookupCount '1' 'Cmd-Status makes only 1 DNS lookup attempt'
 
+    # 12. dns-on rejects positional args
+    $d12 = Join-Path $TmpBase 't12'
+    $r = Invoke-DnsctlMock @('on', '9.9.9.9') $d12
+    Assert-Eq $r.Code 1 'dns-on rejects positional server argument with exit 1'
+
+    # 13. dns-status --fast skips lookup
+    $r = Invoke-DnsctlMock @('status', '--fast') $d12 -LookupOk $false
+    Assert-Eq $r.Code 0 'dns-status --fast exits 0'
+    Assert-Eq ($r.Output -match 'Lookup\s+:\s+skipped') $true 'dns-status --fast reports Lookup : skipped'
+
+    # 14. Failed adapter switch clears stale state.json so dns-status reports off
+    $d14 = Join-Path $TmpBase 't14'
+    $null = Invoke-DnsctlMock @('on') $d14
+    $failSwitchScript = @"
+`$env:DNSCTL_DATA_DIR = '$d14'
+`$env:DNSCTL_SKIP_ELEVATION = '1'
+function Get-NetRoute { param(`$DestinationPrefix, `$ErrorAction) @([PSCustomObject]@{ ifIndex = 24; RouteMetric = 0; InterfaceMetric = 10 }) }
+function Get-NetAdapter { param(`$ErrorAction) @([PSCustomObject]@{ ifIndex = 24; Name = 'Ethernet'; Status = 'Up'; InterfaceGuid = '{00000000-0000-0000-0000-000000000024}' }) }
+function Get-ItemProperty { param(`$Path, `$Name, `$ErrorAction) `$null }
+function Get-DnsClientServerAddress { param(`$InterfaceIndex, `$AddressFamily, `$ErrorAction) @([PSCustomObject]@{ ServerAddresses = @('192.168.1.1') }) }
+function Set-DnsClientServerAddress { param(`$InterfaceIndex, `$ServerAddresses, [switch]`$ResetServerAddresses, `$ErrorAction) }
+function Clear-DnsClientCache { param(`$ErrorAction) }
+function Resolve-DnsName { param(`$Name, [switch]`$DnsOnly, `$ErrorAction) throw 'Simulated lookup failure' }
+& '$ScriptPath' on 2>`$null
+exit `$LASTEXITCODE
+"@
+    $null = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $failSwitchScript 2>&1 | Out-String)
+    Assert-Eq $LASTEXITCODE 8 'failed adapter switch exits 8'
+    Assert-Eq (Test-Path (Join-Path $d14 'state.json')) $false 'failed adapter switch clears stale state.json'
+
     Write-Output "`nResults: $Pass passed, $Fail failed"
     if ($Fail -gt 0) { exit 1 }
 } finally {
