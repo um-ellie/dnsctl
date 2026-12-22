@@ -565,6 +565,50 @@ EOF
     assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dnsctl")" "1.1.1.1" "SIGTERM during cmd_set config write rolls back active DNS to 1.1.1.1"
 }
 
+test_root_installer_linux_only() {
+    local tdir root_installer os out err rc curl_log
+    tdir="$TMP_BASE/root_inst"
+    root_installer="$REPO_DIR/../install"
+    rm -rf "$tdir"
+    mkdir -p "$tdir/stubbin" "$tdir/home"
+    curl_log="$tdir/curl.called"
+
+    # Failing curl stub proves non-Linux rejection performs zero downloads
+    cat > "$tdir/stubbin/curl" <<EOF
+#!/usr/bin/env bash
+touch "$curl_log"
+exit 99
+EOF
+    chmod +x "$tdir/stubbin/curl"
+
+    # Local Linux invocation succeeds via root install script
+    cat > "$tdir/stubbin/uname" <<'EOF'
+#!/usr/bin/env bash
+echo Linux
+EOF
+    chmod +x "$tdir/stubbin/uname"
+    out="$(HOME="$tdir/home" PATH="$tdir/stubbin:/usr/bin:/bin" bash "$root_installer")"
+    assert_eq "$([ -x "$tdir/home/.local/bin/dnsctl" ] && echo yes)" "yes" "root install works on Linux (local clone)"
+    assert_eq "$([ ! -e "$curl_log" ] && echo clean)" "clean" "root install does not call curl for local Linux clone"
+    assert_contains "$out" "Add $tdir/home/.local/bin to your PATH" "root install delegates cleanly to linux/install.sh"
+
+    # Non-Linux OS values are rejected without downloads or filesystem writes
+    for os in "MINGW64_NT-10.0" "MSYS_NT-10.0" "CYGWIN_NT-10.0" "Darwin" "FreeBSD" "unknown"; do
+        rm -rf "$tdir/home" "$curl_log"
+        mkdir -p "$tdir/home"
+        cat > "$tdir/stubbin/uname" <<EOF
+#!/usr/bin/env bash
+echo "$os"
+EOF
+        chmod +x "$tdir/stubbin/uname"
+        rc=0
+        err="$(HOME="$tdir/home" PATH="$tdir/stubbin:/usr/bin:/bin" bash "$root_installer" 2>&1 >/dev/null)" || rc=$?
+        assert_eq "$rc" "1" "root install rejects $os with exit 1"
+        assert_contains "$err" "Error: Unsupported OS ($os). Only Linux is supported." "root install reports Linux-only error for $os"
+        assert_eq "$([ ! -e "$curl_log" ] && [ -z "$(ls -A "$tdir/home")" ] && echo clean)" "clean" "root install makes no downloads or writes for $os"
+    done
+}
+
 test_set_and_validation
 test_config_recovery
 test_idempotency_and_backends
@@ -574,6 +618,7 @@ test_status_unprivileged
 test_nonroot_status_sbin_path
 test_elevation_nomgr_help
 test_install_uninstall
+test_root_installer_linux_only
 test_hardening_and_optimizations
 test_resolver_and_signal_rollback
 

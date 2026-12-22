@@ -4,46 +4,35 @@
 
 # dnsctl
 
-ابزاری مینیمال و بدون وابستگی خارجی برای تغییر DNS کل سیستم در لینوکس و ویندوز ۱۱ همراه با راستی‌آزمایی خودکار و بازگشت دقیق به تنظیمات قبلی.
+ابزاری مینیمال و بدون وابستگی خارجی برای تغییر DNS کل سیستم در لینوکس همراه با راستی‌آزمایی خودکار و بازگشت دقیق به تنظیمات قبلی.
 
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%2011-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![License](https://img.shields.io/badge/license-MIT-green)
+![Platform](https://img.shields.io/badge/platform-Linux-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![License](https://img.shields.io/badge/license-MIT-green)
 
 ## ویژگی‌های کلیدی
 
-- **ایمن به‌صورت پیش‌فرض**: پس از هر تغییر، عملکرد DNS را از طریق resolver سیستم بررسی می‌کند و در صورت خطا یا دریافت سیگنال قطع (`SIGINT`/`SIGTERM`/`SIGHUP` در لینوکس) به‌طور خودکار به DNS قبلی بازمی‌گردد.
-- **بدون وابستگی خارجی**: در لینوکس فقط از Bash و ابزارهای بومی (`openresolv`، `NetworkManager` یا `systemd-resolved`) و در ویندوز ۱۱ از ماژول‌های داخلی PowerShell (`DnsClient`) استفاده می‌کند.
-- **بازگردانی دقیق**: وضعیت قبلی `openresolv`، `NetworkManager` یا `systemd-resolved` را در لینوکس و تنظیمات DHCP یا استاتیک IPv4/IPv6 را در ویندوز ۱۱ دقیقاً بازمی‌گرداند.
+- **ایمن به‌صورت پیش‌فرض**: پس از هر تغییر، عملکرد DNS را از طریق resolver سیستم بررسی می‌کند و در صورت خطا یا دریافت سیگنال قطع (`SIGINT`/`SIGTERM`/`SIGHUP`) به‌طور خودکار به DNS قبلی بازمی‌گردد.
+- **بدون وابستگی خارجی**: فقط از Bash و ابزارهای بومی لینوکس (`openresolv`، `NetworkManager` یا `systemd-resolved`) استفاده می‌کند.
+- **بازگردانی دقیق**: هنگام غیرفعال‌سازی یا بازگشت خودکار، وضعیت قبلی `openresolv`، `NetworkManager` یا `systemd-resolved` را دقیقاً بازمی‌گرداند.
 - **پشتیبانی از IP دلخواه و پیش‌تنظیم‌ها**: از IPv4، IPv6 (از جمله IPv4-mapped IPv6) و پیش‌تنظیم‌های آماده (`cloudflare`، `google`، `quad9`) پشتیبانی می‌کند.
-- **ایمن در برابر اجرای هم‌زمان**: از `flock` در لینوکس و `Global\dnsctl.lock` Mutex در ویندوز استفاده می‌کند.
+- **ایمن در برابر اجرای هم‌زمان**: برای جلوگیری از تغییرات تداخلی از `flock` روی `/run/dnsctl.lock` استفاده می‌کند.
 
 ## پیش‌نیازها
 
-- **لینوکس**: Bash نسخه ۴ به بالا، `flock`، `timeout`، `getent`، `sudo` (برای تغییرات بدون دسترسی root) و یکی از مدیران `openresolv` (`resolvconf`)، `NetworkManager` (`nmcli`) یا `systemd-resolved` (`resolvectl`).
-- **ویندوز ۱۱**: PowerShell نسخه ۵.۱ به بالا با ماژول‌های داخلی `DnsClient`، `NetAdapter` و `NetTCPIP` و دسترسی Administrator (در زمان تغییر DNS از طریق UAC درخواست می‌شود).
+- **فقط لینوکس**: Bash نسخه ۴ به بالا، `flock`، `timeout`، `getent`، `sudo` (برای تغییرات بدون دسترسی root) و یکی از مدیران `openresolv` (`resolvconf`)، `NetworkManager` (`nmcli`) یا `systemd-resolved` (`resolvectl`).
 
 ## نصب سریع
 
-**لینوکس** (یا Git Bash در ویندوز):
+**نصب از راه دور**:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/main/install | bash
 ```
 
-**ویندوز ۱۱ (Command Prompt)**:
-
-```cmd
-curl.exe -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/main/install -o "%TEMP%\dnsctl-install.cmd" && "%TEMP%\dnsctl-install.cmd"
-```
-
-**ویندوز ۱۱ (PowerShell)**:
-
-```powershell
-curl.exe -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/main/install -o "$env:TEMP\dnsctl-install.cmd"; & "$env:TEMP\dnsctl-install.cmd"
-```
-
 **نصب از مخزن محلی**:
-- لینوکس: `./linux/install.sh`
-- ویندوز ۱۱: `powershell -ExecutionPolicy Bypass -File windows\install.ps1`
+
+```bash
+./linux/install.sh
+```
 
 ## استفاده پایه
 
@@ -62,15 +51,15 @@ dns-off              # disable custom DNS and restore original system DNS
 
 ابتدا DNS اصلی سیستم را بازمی‌گرداند و سپس فایل‌های نصب‌شده را پاک می‌کند:
 
-- **لینوکس**: `./linux/uninstall.sh`
-- **ویندوز ۱۱**: `powershell -ExecutionPolicy Bypass -File "%LocalAppData%\dnsctl\uninstall.ps1"`
+```bash
+./linux/uninstall.sh
+```
 
 ## مستندات کامل
 
 پیش از اجرای `dnsctl`، جزئیات فنی کامل شامل تمام فایل‌های لمس‌شده، تغییرات سیستم‌عامل، سطح دسترسی لازم، ماندگاری پس از ریبوت و عیب‌یابی را مطالعه کنید:
 
 - [راهنمای کامل لینوکس](docs/linux.fa.md) ([Linux Detailed Guide](docs/linux.md))
-- [راهنمای کامل ویندوز ۱۱](docs/windows.fa.md) ([Windows 11 Detailed Guide](docs/windows.md))
 
 ## مجوز
 

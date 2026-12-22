@@ -8,7 +8,7 @@ This document describes the exact behavior of `dnsctl` on Linux, derived strictl
 
 | Component | Role |
 | --- | --- |
-| `install` | Polyglot launcher: when run on `Linux`, runs local `linux/install.sh` if present, or downloads `linux/install.sh` and `linux/bin/dnsctl` via `curl` into a temporary directory (`mktemp -d`), executes `install.sh`, and removes the temporary directory on exit. |
+| `install` | Linux-only installer: when run on `Linux`, runs local `linux/install.sh` if present, or downloads `linux/install.sh` and `linux/bin/dnsctl` via `curl` into a temporary directory (`mktemp -d`), executes `install.sh`, and removes the temporary directory on exit. Rejects all non-Linux operating systems with exit code `1`. |
 | `linux/install.sh` | Installs `dnsctl` (`0755`) into `~/.local/bin` (or `$DNSCTL_BIN_DIR`) and creates symlinks `dns-on`, `dns-off`, `dns-set`, and `dns-status` pointing to `dnsctl`. Prints a `PATH` reminder if `$BIN_DIR` is not in `$PATH`. |
 | `linux/bin/dnsctl` | Main Bash CLI (`set -euo pipefail`). Dispatches via `basename "$0"` (symlink) or first positional argument. |
 | `linux/uninstall.sh` | Runs `dnsctl _purge` when `$BIN_DIR/dnsctl` is executable (disabling custom DNS and removing config/runtime files), deletes `$BIN_DIR` binaries/symlinks, or falls back to removing leftover config/runtime files directly if `dnsctl` is absent. |
