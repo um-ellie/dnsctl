@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Linux-only installer for dnsctl.
+# Linux-only installer for dns (local clone or remote curl | bash).
 set -euo pipefail
 
-BASE_URL="${DNSCTL_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/main}"
+BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/main}"
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,9 +17,10 @@ case "$OS_NAME" in
         TMP_DIR="$(mktemp -d)"
         trap 'rm -rf "$TMP_DIR"' EXIT
         mkdir -p "$TMP_DIR/bin"
+        printf '[INFO] Downloading dns installer and executable from %s\n' "$BASE_URL"
         curl -fsSL "$BASE_URL/linux/install.sh" -o "$TMP_DIR/install.sh"
-        curl -fsSL "$BASE_URL/linux/bin/dnsctl" -o "$TMP_DIR/bin/dnsctl"
-        chmod +x "$TMP_DIR/install.sh" "$TMP_DIR/bin/dnsctl"
+        curl -fsSL "$BASE_URL/linux/bin/dns" -o "$TMP_DIR/bin/dns"
+        chmod +x "$TMP_DIR/install.sh" "$TMP_DIR/bin/dns"
         exec bash "$TMP_DIR/install.sh" "$@"
         ;;
     *)

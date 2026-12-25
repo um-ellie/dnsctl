@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Linux-only uninstaller launcher for dns (local clone or remote curl | bash).
+set -euo pipefail
+
+BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/main}"
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
+case "$OS_NAME" in
+    Linux)
+        if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/linux/uninstall.sh" ]; then
+            exec bash "$SCRIPT_DIR/linux/uninstall.sh" "$@"
+        fi
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        printf '[INFO] Downloading self-contained dns uninstaller from %s\n' "$BASE_URL"
+        curl -fsSL "$BASE_URL/linux/uninstall.sh" -o "$TMP_DIR/uninstall.sh"
+        chmod +x "$TMP_DIR/uninstall.sh"
+        exec bash "$TMP_DIR/uninstall.sh" "$@"
+        ;;
+    *)
+        printf 'Error: Unsupported OS (%s). Only Linux is supported.\n' "$OS_NAME" >&2
+        exit 1
+        ;;
+esac

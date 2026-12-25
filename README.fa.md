@@ -2,23 +2,24 @@
 
 [English](README.md) | **فارسی**
 
-# dnsctl
+# dns
 
-ابزاری مینیمال و بدون وابستگی خارجی برای تغییر DNS کل سیستم در لینوکس همراه با راستی‌آزمایی خودکار و بازگشت دقیق به تنظیمات قبلی.
+ابزاری مینیمال، شفاف و بدون وابستگی خارجی برای مدیریت DNSهای شخصی و خصوصی در لینوکس؛ تمام تنظیمات در پوشه Home هر کاربر ذخیره می‌شود، هیچ فایل ماندگاری در `/etc` ساخته نمی‌شود، هر تغییر راستی‌آزمایی می‌شود و سیستم حذف کامل (محلی و از طریق `curl`) بازگشت کامل تغییرات را بررسی می‌کند.
 
 ![Platform](https://img.shields.io/badge/platform-Linux-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![License](https://img.shields.io/badge/license-MIT-green)
 
 ## ویژگی‌های کلیدی
 
-- **ایمن به‌صورت پیش‌فرض**: پس از هر تغییر، عملکرد DNS را از طریق resolver سیستم بررسی می‌کند و در صورت خطا یا دریافت سیگنال قطع (`SIGINT`/`SIGTERM`/`SIGHUP`) به‌طور خودکار به DNS قبلی بازمی‌گردد.
-- **بدون وابستگی خارجی**: فقط از Bash و ابزارهای بومی لینوکس (`openresolv`، `NetworkManager` یا `systemd-resolved`) استفاده می‌کند.
-- **بازگردانی دقیق**: هنگام غیرفعال‌سازی یا بازگشت خودکار، وضعیت قبلی `openresolv`، `NetworkManager` یا `systemd-resolved` را دقیقاً بازمی‌گرداند.
-- **پشتیبانی از IP دلخواه و پیش‌تنظیم‌ها**: از IPv4، IPv6 (از جمله IPv4-mapped IPv6) و پیش‌تنظیم‌های آماده (`cloudflare`، `google`، `quad9`) پشتیبانی می‌کند.
-- **ایمن در برابر اجرای هم‌زمان**: برای جلوگیری از تغییرات تداخلی از `flock` روی `/run/dnsctl.lock` استفاده می‌کند.
+- **دستور یکپارچه و ساده**: فقط یک دستور `dns` (`dns set`، `dns on`، `dns off`، `dns status`، `dns presets`، `dns uninstall`، `dns help`) بدون هیچ symlink اضافه.
+- **ذخیره‌سازی در Home و احترام به حریم خصوصی**: سرورهای شخصی شما در `~/.config/dns/config` (`0600`) ذخیره می‌شوند، هیچ فایل ماندگاری در `/etc` ایجاد نمی‌شود، هنگام خاموش بودن نیازی به `sudo` نیست و اگر هیچ DNS شخصی ست نشده باشد برنامه هرگز بی‌سروصدا به DNS عمومی وصل نمی‌شود.
+- **ایمن همراه با بازگشت خودکار**: پس از هر تغییر عملکرد DNS را بررسی می‌کند و در صورت خطای اعمال، خطای lookup، خطای نوشتن یا سیگنال قطع (`SIGINT`/`SIGTERM`/`SIGHUP`) دقیقاً به وضعیت قبلی بازمی‌گردد.
+- **شفافیت کامل**: نصب، تغییر DNS و حذف نصب دقیقاً مسیر فایل‌ها، مدیر DNS، وضعیت قبل و بعد و نتیجه راستی‌آزمایی را نمایش می‌دهند.
+- **حذف کامل و راستی‌آزمایی‌شده**: اسکریپت مستقل محلی و از راه دور (`curl | bash`) تغییرات فعال `openresolv`، `NetworkManager` و `systemd-resolved` را برمی‌گرداند، آثار قدیمی و فایل‌های موقت را پاک می‌کند، از `--dry-run` پشتیبانی می‌کند و اگر چیزی باقی بماند صادقانه گزارش می‌دهد.
+- **بدون وابستگی خارجی**: فقط Bash و ابزارهای بومی لینوکس.
 
 ## پیش‌نیازها
 
-- **فقط لینوکس**: Bash نسخه ۴ به بالا، `flock`، `timeout`، `getent`، `sudo` (برای تغییرات بدون دسترسی root) و یکی از مدیران `openresolv` (`resolvconf`)، `NetworkManager` (`nmcli`) یا `systemd-resolved` (`resolvectl`).
+- **فقط لینوکس**: Bash نسخه ۴ به بالا، `flock`، `timeout`، `getent`، `sudo` (فقط برای تغییر DNS سیستم)، `curl` (فقط برای نصب/حذف از راه دور) و یکی از مدیران `openresolv` (`resolvconf`)، `NetworkManager` (`nmcli`) یا `systemd-resolved` (`resolvectl`).
 
 ## نصب سریع
 
@@ -28,36 +29,61 @@
 curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/main/install | bash
 ```
 
+**روش امن‌تر (ابتدا دانلود و بررسی کنید)**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/main/install -o install && less install && bash install
+```
+
 **نصب از مخزن محلی**:
 
 ```bash
-./linux/install.sh
+./install
 ```
 
 ## استفاده پایه
 
 ```bash
-dnsctl presets       # list built-in presets and their IP addresses
-dns-set cloudflare   # save DNS servers (updates active DNS only if already on)
-dns-on               # enable saved custom DNS (defaults to cloudflare if unset)
-dns-status           # show state, active servers, saved config, manager, and lookup
-dns-status --fast    # show status immediately without running a lookup probe
-dns-off              # disable custom DNS and restore original system DNS
+dns set 10.0.0.2 10.0.0.3   # save your personal DNS servers in ~/.config/dns/config (no sudo when off)
+dns on                      # enable your saved personal DNS (refuses until you run dns set)
+dns status                  # show state, active servers, saved config, config path, manager, and lookup
+dns status --fast           # show status immediately without running a lookup probe
+dns off                     # disable custom DNS and restore original system DNS
+dns presets                 # list optional built-in presets (cloudflare, google, quad9)
 ```
 
-در شبکه‌های آفلاین یا خصوصی می‌توانید `--no-verify` را به `dns-on` یا `dns-set` بدهید یا `DNSCTL_TEST_DOMAIN` را تنظیم کنید. تمام دستورها با قالب `dnsctl <on|off|set|status|presets>` و گزینه `-h` / `--help` نیز کار می‌کنند.
+در شبکه‌های خصوصی یا آفلاین که دامنه `example.com` حل نمی‌شود، می‌توانید `--no-verify` را به `dns on` / `dns set` بدهید یا `DNS_TEST_DOMAIN` را تنظیم کنید. همه زیردستورها از `-h` / `--help` پشتیبانی می‌کنند.
 
-## حذف نصب
+## حذف کامل برنامه
 
-ابتدا DNS اصلی سیستم را بازمی‌گرداند و سپس فایل‌های نصب‌شده را پاک می‌کند:
+تغییرات فعال DNS را فوراً بازمی‌گرداند (حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد)، تمام فایل‌های برنامه و آثار نسخه‌های قدیمی را حذف می‌کند، پوشه `~/.config/dns` را فقط در صورت خالی بودن برمی‌دارد و در پایان نبود هرگونه باقی‌مانده را راستی‌آزمایی می‌کند.
+
+**حذف از راه دور**:
 
 ```bash
-./linux/uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/main/uninstall | bash
 ```
+
+**پیش‌نمایش حذف از راه دور بدون اعمال تغییر**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/main/uninstall | bash -s -- --dry-run
+```
+
+**حذف از طریق دستور نصب‌شده یا مخزن محلی**:
+
+```bash
+dns uninstall               # or: dns uninstall --dry-run
+./uninstall                 # or: ./uninstall --dry-run
+```
+
+## مهاجرت از نسخه قدیمی `dnsctl`
+
+دستورهای قدیمی `dnsctl`، `dns-on`، `dns-off`، `dns-set`، `dns-status` و فایل سراسری `/etc/dnsctl.conf` با `dns` و `~/.config/dns/config` جایگزین شده‌اند. برای پاکسازی کامل آثار قدیمی پیش از نصب نسخه جدید، `./uninstall` (یا لینک `curl` بالا) را اجرا کنید، سپس با `install` دوباره نصب کرده و `dns set <ip>` را بزنید.
 
 ## مستندات کامل
 
-پیش از اجرای `dnsctl`، جزئیات فنی کامل شامل تمام فایل‌های لمس‌شده، تغییرات سیستم‌عامل، سطح دسترسی لازم، ماندگاری پس از ریبوت و عیب‌یابی را مطالعه کنید:
+پیش از استفاده، جزئیات فنی کامل شامل تمام فایل‌های لمس‌شده، تغییرات سیستم‌عامل، قوانین سطح دسترسی، ماندگاری پس از ریبوت، کدهای خروج و دستورات بازگردانی دستی را ببینید:
 
 - [راهنمای کامل لینوکس](docs/linux.fa.md) ([Linux Detailed Guide](docs/linux.md))
 
