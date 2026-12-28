@@ -14,7 +14,7 @@ A minimal, transparent, zero-dependency Linux CLI for managing your personal or 
 - **Safe with exact rollback**: Verifies DNS resolution after every change and automatically rolls back on apply failure, lookup failure, write failure, or signal interruption (`SIGINT`/`SIGTERM`/`SIGHUP`).
 - **Full transparency**: Every install, switch, and uninstall prints exact file paths, the DNS manager affected, before/after state, and verification outcomes.
 - **Single-source, verified uninstall**: The `dns` executable is the single source of truth for uninstall across `dns uninstall`, `./uninstall`, `./linux/uninstall.sh`, and remote (`curl | bash`) uninstall—even if `~/.local/bin/dns` has already been deleted. Supports `--dry-run`, cleans temp leftovers, and reports honestly if anything remains.
-- **Pinned release downloads**: Remote install and uninstall download from a tagged release (`v1.0.0`) by default (overridable via `DNS_BASE_URL`), validate every downloaded file before running it, and leave the system unchanged on failed or partial downloads.
+- **Pinned release downloads**: Remote install and uninstall download from a tagged release (`v1.0.1`) by default (overridable via `DNS_BASE_URL`), validate every downloaded file before running it, and leave the system unchanged on failed or partial downloads.
 - **Zero external dependencies**: Pure Bash using native Linux tools.
 
 ## Requirements
@@ -23,14 +23,14 @@ A minimal, transparent, zero-dependency Linux CLI for managing your personal or 
 
 ## Quick Install
 
-**Remote install** (pinned to release `v1.0.0`):
+**Remote install** (pinned to release `v1.0.1`):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/install | bash
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/install | bash
 ```
 
 **Safer (download and inspect first)**:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/install -o install && less install && bash install
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/install -o install && less install && bash install
 ```
 
 **From a local clone**:
@@ -50,7 +50,7 @@ dns status                  # show state, servers, config, manager, lookup, and 
 dns status --fast           # show status immediately without running a lookup probe
 dns off                     # disable custom DNS and restore original system DNS
 dns presets                 # list optional built-in presets (cloudflare, google, quad9)
-dns --version               # print installed version (v1.0.0)
+dns --version               # print installed version (v1.0.1)
 ```
 
 For private or offline networks where `example.com` cannot resolve, pass `--no-verify` to `dns on` / `dns set` or set `DNS_TEST_DOMAIN`. Every subcommand accepts `-h` / `--help`.
@@ -59,14 +59,14 @@ For private or offline networks where `example.com` cannot resolve, pass `--no-v
 
 Reverts active DNS overrides immediately (even if `~/.local/bin/dns` was already deleted), removes all `dns` files and temp leftovers, removes `~/.config/dns` only if empty, and verifies that nothing remains.
 
-**Remote uninstall** (pinned to release `v1.0.0`):
+**Remote uninstall** (pinned to release `v1.0.1`):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/uninstall | bash
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/uninstall | bash
 ```
 
 **Preview remote uninstall without making changes**:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/uninstall | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/uninstall | bash -s -- --dry-run
 ```
 
 **From the installed command or local clone**:

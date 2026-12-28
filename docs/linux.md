@@ -8,10 +8,10 @@ This document describes the exact behavior of `dns` on Linux, derived strictly f
 
 | Component | Role |
 | --- | --- |
-| `install` | Linux-only installer launcher: runs local `linux/install.sh` if present, or downloads `linux/install.sh` and `linux/bin/dns` via `curl -fsSL` from the pinned release tag (`v1.0.0`, overridable via `DNS_BASE_URL`) into a temporary directory (`mktemp -d`), verifies each downloaded file is non-empty and passes `bash -n` before executing anything, runs `install.sh`, and removes the temporary directory on exit. Rejects non-Linux systems with exit code `1`. |
+| `install` | Linux-only installer launcher: runs local `linux/install.sh` if present, or downloads `linux/install.sh` and `linux/bin/dns` via `curl -fsSL` from the pinned release tag (`v1.0.1`, overridable via `DNS_BASE_URL`) into a temporary directory (`mktemp -d`), verifies each downloaded file is non-empty and passes `bash -n` before executing anything, runs `install.sh`, and removes the temporary directory on exit. Rejects non-Linux systems with exit code `1`. |
 | `linux/install.sh` | Installs only `$DNS_BIN_DIR/dns` (`0755`, default `~/.local/bin/dns`). Prints exact installed paths, the Home config path, and a `PATH` reminder if needed. Never edits shell rc files or DNS settings. |
 | `linux/bin/dns` | Single Bash 4+ CLI (`set -euo pipefail`) and single source of truth for all runtime and uninstall behavior, dispatching subcommands `on`, `off`, `set`, `status`, `presets`, `uninstall`, and `help`. |
-| `uninstall` | Linux-only uninstaller launcher: runs local `linux/bin/dns uninstall` if present, or downloads `linux/bin/dns` via `curl -fsSL` from the pinned release tag (`v1.0.0`, overridable via `DNS_BASE_URL`) into a temporary directory (`mktemp -d`), verifies the download is non-empty and passes `bash -n` before executing anything, runs `dns uninstall` (forwarding flags like `--dry-run`), and removes the temporary directory on exit. Works even if `~/.local/bin/dns` has already been deleted. Rejects non-Linux systems with exit code `1`. |
+| `uninstall` | Linux-only uninstaller launcher: runs local `linux/bin/dns uninstall` if present, or downloads `linux/bin/dns` via `curl -fsSL` from the pinned release tag (`v1.0.1`, overridable via `DNS_BASE_URL`) into a temporary directory (`mktemp -d`), verifies the download is non-empty and passes `bash -n` before executing anything, runs `dns uninstall` (forwarding flags like `--dry-run`), and removes the temporary directory on exit. Works even if `~/.local/bin/dns` has already been deleted. Rejects non-Linux systems with exit code `1`. |
 | `linux/uninstall.sh` | Thin local wrapper delegating directly to `linux/bin/dns uninstall "$@"`. Contains zero duplicated uninstall logic. |
 
 ## 2. Step-by-Step Behavior
@@ -59,7 +59,7 @@ This document describes the exact behavior of `dns` on Linux, derived strictly f
 - `dns status [--fast]`: Read-only, no `sudo`, no lock. Inspects all supported managers for active overrides. Filters out `systemd-resolved` local stub addresses (`127.0.0.53`, `127.0.0.54`) so `Servers` shows real upstream servers. Warns with `[WARN] DNS drift detected! Expected: ... | Actual: ...` if another program changed active servers while custom DNS is `on` (never modifies anything). Prints an `[INFO]` note when an ephemeral NetworkManager override is active under `/run/NetworkManager/conf.d` (does not survive reboot). Prints 6 lines: `Custom DNS`, `Servers`, `Saved`, `Config`, `Manager` (lists active manager(s) when on), `Lookup` (`ok`/`failed`/`skipped`, appending `(indirect)` when `dig` is unavailable).
 - `dns profiles [list|rm <name>]`: Lists or removes named profiles stored as `PROFILE_<name>="..."` alongside `SERVERS="..."` in `$CONFIG_FILE` (preserving existing config without data loss). Profile names must match `^[A-Za-z][A-Za-z0-9_-]*$` and cannot clash with presets (`cloudflare`, `google`, `quad9`).
 - `dns completion bash`: Prints the Bash tab completion script (installed user-locally to `${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/dns` by `linux/install.sh` and removed on uninstall; zero edits to shell rc files).
-- `dns --version` / `-V`: Prints `dns v1.0.0` (matching the release tag).
+- `dns --version` / `-V`: Prints `dns v1.0.1` (matching the release tag).
 
 ### Uninstallation (`dns uninstall`, `./uninstall`, `./linux/uninstall.sh`, `curl ... | bash`)
 All entry points execute `run_uninstall` inside `linux/bin/dns` (supporting `--dry-run`):
@@ -78,7 +78,7 @@ All entry points execute `run_uninstall` inside `linux/bin/dns` (supporting `--d
 | `DNS_BIN_DIR` | `$HOME/.local/bin` | Target install/uninstall directory |
 | `DNS_CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/dns` | Per-user configuration directory in Home |
 | `DNS_TEST_DOMAIN` | `example.com` | Domain used by lookup verification (`dns on`, `dns set`, `dns status`) |
-| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0` | Base URL override for remote `install` and `uninstall` |
+| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1` | Base URL override for remote `install` and `uninstall` |
 | `DNS_ROOT` | *(empty)* | Root prefix override for isolated testing (`/etc`, `/run`, `/usr/sbin`, `/sbin`) |
 | `--no-verify` | *(off)* | Skips lookup verification on `dns on` and `dns set` |
 | `--fast` | *(off)* | Skips the `1s` lookup probe in `dns status` |

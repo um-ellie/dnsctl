@@ -621,11 +621,11 @@ EOF
     chmod +x "$tdir/bin/uname" "$tdir/bin/curl"
     rm -f "$tdir/localbin/dns"
 
-    # Default URL uses pinned tag v1.0.0, not main
+    # Default URL uses pinned tag v1.0.1, not main
     out="$(run_in_env "$tdir" bash -s < "$INSTALL_ROOT" 2>&1)"
     assert_exists "$tdir/localbin/dns" "remote curl install installs dns"
     assert_contains "$out" "[OK] Installed" "remote install prints [OK]"
-    assert_contains "$(cat "$curl_log")" "/v1.0.0/linux/install.sh" "remote install defaults to tagged release v1.0.0"
+    assert_contains "$(cat "$curl_log")" "/v1.0.1/linux/install.sh" "remote install defaults to tagged release v1.0.1"
     assert_not_contains "$(cat "$curl_log")" "/main/" "remote install does not download from main"
 
     # DNS_BASE_URL override is honored
@@ -643,7 +643,7 @@ EOF
     assert_absent "$tdir/localbin/dns" "remote curl uninstall removes installed dns"
     assert_absent "$tdir/home/.config/dns/config" "remote curl uninstall removes config"
     assert_contains "$out" "[OK] Verified:" "remote curl uninstall verifies clean state"
-    assert_contains "$(cat "$curl_log")" "/v1.0.0/linux/bin/dns" "remote uninstall defaults to tagged release v1.0.0"
+    assert_contains "$(cat "$curl_log")" "/v1.0.1/linux/bin/dns" "remote uninstall defaults to tagged release v1.0.1"
 
     # Remote uninstall WITHOUT dns installed (already deleted)
     mkdir -p "$tdir/home/.config/dns"
@@ -1041,9 +1041,9 @@ test_profiles_drift_version_completion() {
 
     # --version / -V match release tag
     out="$(run_in_env "$tdir" dns --version 2>&1)"
-    assert_eq "$out" "dns v1.0.0" "dns --version outputs v1.0.0"
+    assert_eq "$out" "dns v1.0.1" "dns --version outputs v1.0.1"
     out="$(run_in_env "$tdir" dns -V 2>&1)"
-    assert_eq "$out" "dns v1.0.0" "dns -V outputs v1.0.0"
+    assert_eq "$out" "dns v1.0.1" "dns -V outputs v1.0.1"
 
     # Existing SERVERS config migrates cleanly with zero data loss
     mkdir -p "$tdir/home/.config/dns"
@@ -1222,6 +1222,85 @@ test_uninstall_restores_resolved_prior_settings() {
     assert_contains "$out" "resolvectl revert eth0" "uninstall prints manual recovery command"
 }
 
+# 26. Regression: transactional cross-manager switch rollback on apply, lookup, config write, signal, and failed restore.
+test_transactional_manager_switch() {
+    local tdir out rc=0
+
+    # A. Apply failure during switch from NetworkManager -> openresolv restores NM override
+    tdir="$(setup_env tx_apply all)"
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.1\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
+    run_in_env "$tdir" dns set 10.30.0.1 >/dev/null 2>&1 || true
+    # Re-seed NM override and force openresolv apply to fail
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.1\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
+    rm -f "$tdir/root/run/resolvconf/interfaces/dns"
+    cat > "$tdir/bin/resolvconf" <<'EOF'
+#!/usr/bin/env bash
+# openresolv mock
+IFACE_DIR="${DNS_ROOT}/run/resolvconf/interfaces"
+if [ "${1:-}" = "-l" ]; then [ -f "$IFACE_DIR/$2" ] && cat "$IFACE_DIR/$2"; exit 0; fi
+exit 1
+EOF
+    chmod +x "$tdir/bin/resolvconf"
+    rc=0; out="$(run_in_env "$tdir" dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "7" "switch apply failure exits 7"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch apply failure restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.1" "switch apply failure restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch apply failure leaves no openresolv override"
+
+    # B. Lookup failure during switch from NetworkManager -> openresolv restores NM override
+    tdir="$(setup_env tx_lookup all)"
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.2\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
+    rc=0; out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.30.0.2 2>&1)" || rc=$?
+    assert_eq "$rc" "8" "switch lookup failure exits 8"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch lookup failure restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.2" "switch lookup failure restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch lookup failure removes openresolv override"
+
+    # C. Config write failure during active switch from NetworkManager -> openresolv restores NM override
+    tdir="$(setup_env tx_cfg all)"
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.3\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
+    mkdir -p "$tdir/home/.config/dns"
+    printf 'KEEP\n' > "$tdir/victim"
+    ln -sf "$tdir/victim" "$tdir/home/.config/dns/config"
+    rc=0; out="$(run_in_env "$tdir" dns set --no-verify 10.30.0.3 2>&1)" || rc=$?
+    assert_eq "$rc" "10" "switch config write failure exits 10"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch config write failure restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.3" "switch config write failure restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch config write failure removes openresolv override"
+
+    # D. Signal interruption (SIGTERM) during switch from NetworkManager -> openresolv restores NM override
+    tdir="$(setup_env tx_sig all)"
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.4\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
+    cat > "$tdir/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+kill -TERM "$PPID" 2>/dev/null || true
+exit 0
+EOF
+    chmod +x "$tdir/bin/sleep"
+    rc=0; out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.30.0.4 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "switch SIGTERM exits 9"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch SIGTERM restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.4" "switch SIGTERM restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch SIGTERM removes openresolv override"
+
+    # E. Failed restore during switch reports honestly and prints manual recovery command
+    tdir="$(setup_env tx_rb_fail all)"
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.5\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
+    cat > "$tdir/bin/nmcli" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-t" ] && [ "${2:-}" = "-f" ] && [ "${3:-}" = "RUNNING" ]; then echo running; exit 0; fi
+if [ -f "${DNS_ROOT}/fail_nm_restore" ]; then exit 1; fi
+touch "${DNS_ROOT}/fail_nm_restore"
+exit 0
+EOF
+    chmod +x "$tdir/bin/nmcli"
+    rc=0; out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.30.0.5 2>&1)" || rc=$?
+    assert_eq "$rc" "8" "switch with failed restore exits 8"
+    assert_contains "$out" "failed to restore" "failed switch restore reports failure honestly"
+    assert_not_contains "$out" "rolled back" "failed switch restore does not falsely claim rolled back"
+    assert_contains "$out" "nmcli general reload conf" "failed switch restore prints manual recovery command"
+}
+
 test_install_single_command_no_legacy
 test_cli_surface_and_unset_refusal
 test_home_first_and_validation
@@ -1246,6 +1325,7 @@ test_dig_strict_reply_validation
 test_single_active_override_on_set_and_on
 test_resolved_live_drift_and_unreadable
 test_uninstall_restores_resolved_prior_settings
+test_transactional_manager_switch
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

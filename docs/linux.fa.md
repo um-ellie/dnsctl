@@ -10,10 +10,10 @@
 
 | بخش | نقش |
 | --- | --- |
-| `install` | راه‌انداز نصب مخصوص لینوکس: در صورت وجود `linux/install.sh` محلی آن را اجرا می‌کند، یا `linux/install.sh` و `linux/bin/dns` را با `curl -fsSL` از تگ انتشار (`v1.0.0`، قابل تغییر با `DNS_BASE_URL`) در پوشه موقت (`mktemp -d`) دانلود می‌کند، پیش از اجرا غیرخالی بودن و سلامت نحوی (`bash -n`) هر فایل را بررسی می‌کند، سپس `install.sh` را اجرا و پوشه موقت را در پایان پاک می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
+| `install` | راه‌انداز نصب مخصوص لینوکس: در صورت وجود `linux/install.sh` محلی آن را اجرا می‌کند، یا `linux/install.sh` و `linux/bin/dns` را با `curl -fsSL` از تگ انتشار (`v1.0.1`، قابل تغییر با `DNS_BASE_URL`) در پوشه موقت (`mktemp -d`) دانلود می‌کند، پیش از اجرا غیرخالی بودن و سلامت نحوی (`bash -n`) هر فایل را بررسی می‌کند، سپس `install.sh` را اجرا و پوشه موقت را در پایان پاک می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
 | `linux/install.sh` | فقط فایل `$DNS_BIN_DIR/dns` (`0755`، پیش‌فرض `~/.local/bin/dns`) را نصب می‌کند. مسیر نصب، مسیر تنظیمات Home و در صورت نیاز یادآوری `PATH` را چاپ می‌کند و هیچ فایل shell rc یا DNS سیستم را دستکاری نمی‌کند. |
 | `linux/bin/dns` | اسکریپت واحد Bash 4+ (`set -euo pipefail`) و تنها منبع منطق اجرا و حذف برای زیردستورهای `on`، `off`، `set`، `status`، `presets`، `uninstall` و `help`. |
-| `uninstall` | راه‌انداز حذف مخصوص لینوکس: در صورت وجود `linux/bin/dns` محلی دستور `uninstall` آن را اجرا می‌کند، یا `linux/bin/dns` را با `curl -fsSL` از تگ انتشار (`v1.0.0`، قابل تغییر با `DNS_BASE_URL`) در پوشه موقت دانلود، اعتبارسنجی (`-s` و `bash -n`) و اجرا می‌کند (با انتقال گزینه‌هایی مثل `--dry-run`) و پوشه موقت را در پایان پاک می‌کند. حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد کار می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
+| `uninstall` | راه‌انداز حذف مخصوص لینوکس: در صورت وجود `linux/bin/dns` محلی دستور `uninstall` آن را اجرا می‌کند، یا `linux/bin/dns` را با `curl -fsSL` از تگ انتشار (`v1.0.1`، قابل تغییر با `DNS_BASE_URL`) در پوشه موقت دانلود، اعتبارسنجی (`-s` و `bash -n`) و اجرا می‌کند (با انتقال گزینه‌هایی مثل `--dry-run`) و پوشه موقت را در پایان پاک می‌کند. حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد کار می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
 | `linux/uninstall.sh` | پوسته نازک محلی که مستقیماً `linux/bin/dns uninstall "$@"` را صدا می‌زند و هیچ منطق تکراری حذف ندارد. |
 
 ## ۲. رفتار گام‌به‌گام
@@ -60,7 +60,7 @@
 - `dns status [--fast]`: فقط‌خواندنی، بدون `sudo` و بدون قفل. همه مدیران پشتیبانی‌شده را بررسی می‌کند. نشانی‌های stub محلی (`127.0.0.53` و `127.0.0.54`) را فیلتر می‌کند تا سرورهای واقعی upstream نمایش داده شوند. در صورت تغییر سرورهای فعال توسط برنامه دیگر هنگام روشن بودن DNS، با `[WARN] DNS drift detected!` هر دو مقدار موردانتظار و واقعی را نشان می‌دهد (بدون تغییر سیستم). هنگام فعال بودن override در `/run/NetworkManager/conf.d` یادآوری می‌کند که با ریبوت پاک می‌شود.
 - `dns profiles [list|rm <name>]`: نمایش یا حذف پروفایل‌های نام‌دار ذخیره‌شده به‌شکل `PROFILE_<name>="..."` کنار `SERVERS="..."` در `$CONFIG_FILE` (بدون از دست رفتن تنظیمات قبلی). نام پروفایل باید با `^[A-Za-z][A-Za-z0-9_-]*$` مطابقت داشته باشد و با نام presetها (`cloudflare`، `google`، `quad9`) تداخل نداشته باشد.
 - `dns completion bash`: چاپ اسکریپت تکمیل خودکار Bash (در مسیر `${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/dns` نصب و هنگام uninstall حذف می‌شود؛ بدون ویرایش فایل‌های shell rc).
-- `dns --version` / `-V`: نمایش `dns v1.0.0` (مطابق با تگ انتشار).
+- `dns --version` / `-V`: نمایش `dns v1.0.1` (مطابق با تگ انتشار).
 
 ### حذف نصب (`dns uninstall`، `./uninstall`، `./linux/uninstall.sh`، `curl ... | bash`)
 تمام مسیرهای ورود، تابع واحد `run_uninstall` درون `linux/bin/dns` را اجرا می‌کنند (با پشتیبانی از `--dry-run`):
@@ -79,7 +79,7 @@
 | `DNS_BIN_DIR` | `$HOME/.local/bin` | مسیر نصب/حذف باینری |
 | `DNS_CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/dns` | پوشه پیکربندی هر کاربر در Home |
 | `DNS_TEST_DOMAIN` | `example.com` | دامنه تست lookup در `dns on`، `dns set` و `dns status` |
-| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0` | بازنویسی نشانی پایه دانلود در `install` و `uninstall` |
+| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1` | بازنویسی نشانی پایه دانلود در `install` و `uninstall` |
 | `DNS_ROOT` | *(خالی)* | پیشوند ریشه برای تست ایزوله (`/etc`، `/run`، `/usr/sbin`، `/sbin`) |
 | `--no-verify` | *(غیرفعال)* | رد کردن تست lookup در `dns on` و `dns set` |
 | `--fast` | *(غیرفعال)* | رد کردن تست `1s` در `dns status` |

@@ -16,7 +16,7 @@
 - **ایمن همراه با بازگشت خودکار**: پس از هر تغییر عملکرد DNS را بررسی می‌کند و در صورت خطای اعمال، خطای lookup، خطای نوشتن یا سیگنال قطع (`SIGINT`/`SIGTERM`/`SIGHUP`) دقیقاً به وضعیت قبلی بازمی‌گردد.
 - **شفافیت کامل**: نصب، تغییر DNS و حذف نصب دقیقاً مسیر فایل‌ها، مدیر DNS، وضعیت قبل و بعد و نتیجه راستی‌آزمایی را نمایش می‌دهند.
 - **حذف تک‌مرجع و راستی‌آزمایی‌شده**: فایل اجرایی `dns` تنها منبع منطق حذف در `dns uninstall`، `./uninstall`، `./linux/uninstall.sh` و حذف از راه دور (`curl | bash`) است—حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد. از `--dry-run` پشتیبانی می‌کند، فایل‌های موقت را پاک می‌کند و اگر چیزی باقی بماند صادقانه گزارش می‌دهد.
-- **دانلود از نسخه تگ‌شده**: نصب و حذف از راه دور به‌صورت پیش‌فرض از تگ انتشار (`v1.0.0`) دانلود می‌کنند (قابل تغییر با `DNS_BASE_URL`)، هر فایل دانلودشده را پیش از اجرا اعتبارسنجی می‌کنند و در صورت دانلود ناموفق یا ناقص هیچ تغییری روی سیستم اعمال نمی‌کنند.
+- **دانلود از نسخه تگ‌شده**: نصب و حذف از راه دور به‌صورت پیش‌فرض از تگ انتشار (`v1.0.1`) دانلود می‌کنند (قابل تغییر با `DNS_BASE_URL`)، هر فایل دانلودشده را پیش از اجرا اعتبارسنجی می‌کنند و در صورت دانلود ناموفق یا ناقص هیچ تغییری روی سیستم اعمال نمی‌کنند.
 - **بدون وابستگی خارجی**: فقط Bash و ابزارهای بومی لینوکس.
 
 ## پیش‌نیازها
@@ -25,16 +25,16 @@
 
 ## نصب سریع
 
-**نصب از راه دور** (تگ انتشار `v1.0.0`):
+**نصب از راه دور** (تگ انتشار `v1.0.1`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/install | bash
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/install | bash
 ```
 
 **روش امن‌تر (ابتدا دانلود و بررسی کنید)**:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/install -o install && less install && bash install
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/install -o install && less install && bash install
 ```
 
 **نصب از مخزن محلی**:
@@ -55,7 +55,7 @@ dns status                  # show state, servers, config, manager, lookup, and 
 dns status --fast           # show status immediately without running a lookup probe
 dns off                     # disable custom DNS and restore original system DNS
 dns presets                 # list optional built-in presets (cloudflare, google, quad9)
-dns --version               # print installed version (v1.0.0)
+dns --version               # print installed version (v1.0.1)
 ```
 
 در شبکه‌های خصوصی یا آفلاین که دامنه `example.com` حل نمی‌شود، می‌توانید `--no-verify` را به `dns on` / `dns set` بدهید یا `DNS_TEST_DOMAIN` را تنظیم کنید. همه زیردستورها از `-h` / `--help` پشتیبانی می‌کنند.
@@ -64,16 +64,16 @@ dns --version               # print installed version (v1.0.0)
 
 تغییرات فعال DNS را فوراً بازمی‌گرداند (حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد)، تمام فایل‌های `dns` و فایل‌های موقت را حذف می‌کند، پوشه `~/.config/dns` را فقط در صورت خالی بودن برمی‌دارد و در پایان نبود هرگونه باقی‌مانده را راستی‌آزمایی می‌کند.
 
-**حذف از راه دور** (تگ انتشار `v1.0.0`):
+**حذف از راه دور** (تگ انتشار `v1.0.1`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/uninstall | bash
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/uninstall | bash
 ```
 
 **پیش‌نمایش حذف از راه دور بدون اعمال تغییر**:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0/uninstall | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.1/uninstall | bash -s -- --dry-run
 ```
 
 **حذف از طریق دستور نصب‌شده یا مخزن محلی**:

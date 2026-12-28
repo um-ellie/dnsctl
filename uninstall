@@ -2,7 +2,7 @@
 # Linux-only uninstaller launcher for dns (local clone or remote curl | bash).
 set -euo pipefail
 
-DEFAULT_REF="v1.0.0"
+DEFAULT_REF="v1.0.1"
 BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/${DEFAULT_REF}}"
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
