@@ -50,10 +50,10 @@ assert_exists() {
 
 setup_env() {
     local name="$1"
+    local backend="${2:-all}"
     local tdir="$TMP_BASE/$name"
     rm -rf "$tdir"
     mkdir -p "$tdir/root/etc/NetworkManager/conf.d" "$tdir/root/run/resolvconf/interfaces" "$tdir/bin" "$tdir/home" "$tdir/localbin" "$tdir/log"
-    touch "$tdir/root/etc/resolvconf.conf"
     printf 'nameserver 192.168.1.1\n' > "$tdir/root/etc/resolv.conf"
 
     cat > "$tdir/bin/id" <<'EOF'
@@ -66,7 +66,9 @@ exec /usr/bin/id "$@"
 EOF
     chmod +x "$tdir/bin/id"
 
-    cat > "$tdir/bin/resolvconf" <<'EOF'
+    if [ "$backend" = "all" ] || [ "$backend" = "openresolv" ]; then
+        touch "$tdir/root/etc/resolvconf.conf"
+        cat > "$tdir/bin/resolvconf" <<'EOF'
 #!/usr/bin/env bash
 # openresolv mock
 set -euo pipefail
@@ -91,9 +93,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 EOF
-    chmod +x "$tdir/bin/resolvconf"
+        chmod +x "$tdir/bin/resolvconf"
+    fi
 
-    cat > "$tdir/bin/nmcli" <<'EOF'
+    if [ "$backend" = "all" ] || [ "$backend" = "NetworkManager" ]; then
+        cat > "$tdir/bin/nmcli" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "-t" ] && [ "${2:-}" = "-f" ] && [ "${3:-}" = "RUNNING" ]; then
@@ -112,9 +116,11 @@ if [ "${1:-}" = "general" ] && [ "${2:-}" = "reload" ]; then
     fi
 fi
 EOF
-    chmod +x "$tdir/bin/nmcli"
+        chmod +x "$tdir/bin/nmcli"
+    fi
 
-    cat > "$tdir/bin/resolvectl" <<'EOF'
+    if [ "$backend" = "all" ] || [ "$backend" = "systemd-resolved" ]; then
+        cat > "$tdir/bin/resolvectl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "status" ]; then
@@ -132,7 +138,8 @@ case "${1:-}" in
         [ "${MOCK_LOOKUP_FAIL:-0}" = "1" ] && exit 1 || exit 0 ;;
 esac
 EOF
-    chmod +x "$tdir/bin/resolvectl"
+        chmod +x "$tdir/bin/resolvectl"
+    fi
 
     cat > "$tdir/bin/ip" <<'EOF'
 #!/usr/bin/env bash
@@ -380,8 +387,7 @@ test_backends_and_rollback() {
     assert_contains "$out" "[SKIP] Custom DNS is already off" "dns off is idempotent"
 
     # NetworkManager
-    tdir="$(setup_env be_nm)"
-    rm -f "$tdir/bin/resolvconf" "$tdir/root/etc/resolvconf.conf"
+    tdir="$(setup_env be_nm NetworkManager)"
     run_in_env "$tdir" dns set 2001:4860:4860::8888 8.8.8.8 >/dev/null
     out="$(run_in_env "$tdir" dns on --no-verify 2>&1)"
     assert_contains "$out" "Manager: NetworkManager" "NM backend enabled"
@@ -392,8 +398,7 @@ test_backends_and_rollback() {
     assert_contains "$(cat "$tdir/log/calls.log")" "nmcli general reload conf" "NM reloaded on off"
 
     # systemd-resolved
-    tdir="$(setup_env be_resolved)"
-    rm -f "$tdir/bin/resolvconf" "$tdir/bin/nmcli" "$tdir/root/etc/resolvconf.conf"
+    tdir="$(setup_env be_resolved systemd-resolved)"
     run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
     out="$(run_in_env "$tdir" MOCK_IFACE="wlan0" dns on --no-verify 2>&1)"
     assert_contains "$out" "Manager: systemd-resolved" "systemd-resolved enabled"
@@ -571,6 +576,98 @@ EOF
     assert_contains "$out" "[OK] Verified:" "remote curl uninstall verifies clean state"
 }
 
+# 10. Single-source generated blocks must stay in sync with linux/lib/shared.sh.
+test_shared_sync_check() {
+    local out rc=0
+    out="$(bash "$REPO_DIR/scripts/sync-shared.sh" --check 2>&1)" || rc=$?
+    assert_eq "$rc" "0" "sync-shared.sh --check exits 0"
+    assert_contains "$out" "in sync" "sync-shared.sh --check confirms zero drift"
+}
+
+# 11. Behavioral parity between `dns uninstall` and standalone `linux/uninstall.sh`.
+test_uninstall_parity() {
+    seed_uninstall_fixture() {
+        local tdir="$1"
+        ln -sf dnsctl "$tdir/localbin/dns-on"
+        touch "$tdir/localbin/dnsctl" "$tdir/localbin/dns-off"
+        printf 'nameserver 1.1.1.1\n' > "$tdir/root/run/resolvconf/interfaces/dns"
+        printf 'nameserver 8.8.8.8\n' > "$tdir/root/run/resolvconf/interfaces/dnsctl"
+        printf '[global-dns-domain-*]\nservers=1.1.1.1\n' > "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf"
+        printf '[global-dns-domain-*]\nservers=8.8.8.8\n' > "$tdir/root/etc/NetworkManager/conf.d/99-dnsctl.conf"
+        touch "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf.Ab12Cd"
+        printf 'INTERFACE=eth0\nSERVERS=1.1.1.1\n' > "$tdir/root/run/dns.resolved.state"
+        printf 'INTERFACE=eth1\nSERVERS=8.8.8.8\n' > "$tdir/root/run/dnsctl.resolved.state"
+        touch "$tdir/root/run/dns.lock" "$tdir/root/run/dnsctl.lock" "$tdir/root/etc/dnsctl.conf"
+        mkdir -p "$tdir/home/.config/dns"
+        printf 'SERVERS="10.0.0.2"\n' > "$tdir/home/.config/dns/config"
+        printf 'keep\n' > "$tdir/home/.config/dns/notes.txt"
+    }
+
+    local d_cli d_sh out_cli out_sh rc_cli=0 rc_sh=0
+    d_cli="$(setup_env parity_cli all)"
+    d_sh="$(setup_env parity_sh all)"
+    seed_uninstall_fixture "$d_cli"
+    seed_uninstall_fixture "$d_sh"
+
+    out_cli="$(run_in_env "$d_cli" dns uninstall --dry-run 2>&1)"
+    out_sh="$(run_in_env "$d_sh" bash "$UNINSTALL_SH" --dry-run 2>&1)"
+    assert_eq "${out_cli//$d_cli/<TDIR>}" "${out_sh//$d_sh/<TDIR>}" "uninstall --dry-run output parity"
+
+    out_cli="$(run_in_env "$d_cli" dns uninstall 2>&1)" || rc_cli=$?
+    out_sh="$(run_in_env "$d_sh" bash "$UNINSTALL_SH" 2>&1)" || rc_sh=$?
+    assert_eq "$rc_cli" "$rc_sh" "uninstall exit code parity on clean run"
+    assert_eq "${out_cli//$d_cli/<TDIR>}" "${out_sh//$d_sh/<TDIR>}" "uninstall output parity on clean run"
+    assert_exists "$d_cli/home/.config/dns/notes.txt" "cli uninstall preserves unrelated file"
+    assert_exists "$d_sh/home/.config/dns/notes.txt" "standalone uninstall preserves unrelated file"
+}
+
+# 12. Signal rollback restores prior DNS and exits 9 when interrupted mid-mutation.
+test_signal_rollback() {
+    local tdir out rc=0
+    tdir="$(setup_env sig_rollback openresolv)"
+    run_in_env "$tdir" dns set 10.1.1.1 >/dev/null
+    run_in_env "$tdir" dns on --no-verify >/dev/null
+
+    # Make lookup fail attempt 1, then have mock sleep (direct child of dns) send SIGTERM while rollback is armed.
+    cat > "$tdir/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+kill -TERM "$PPID" 2>/dev/null || true
+exit 0
+EOF
+    chmod +x "$tdir/bin/sleep"
+
+    out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.9.9.9 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "SIGTERM mid-mutation exits 9"
+    assert_contains "$out" "previous DNS restored" "signal rollback prints confirmation"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns")" "10.1.1.1" "signal rollback restores prior openresolv IP"
+}
+
+# 13. systemd-resolved default-interface switch reverts previous iface and records new iface.
+test_resolved_interface_switch() {
+    local tdir out
+    tdir="$(setup_env resolved_switch systemd-resolved)"
+    run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
+    run_in_env "$tdir" MOCK_IFACE="eth0" dns on --no-verify >/dev/null
+    out="$(run_in_env "$tdir" MOCK_IFACE="wlan0" dns set --no-verify 9.9.9.9 2>&1)"
+    assert_contains "$out" "Saved personal DNS: 9.9.9.9" "resolved interface switch saves new IP"
+    assert_contains "$(cat "$tdir/log/calls.log")" "resolvectl revert eth0" "resolved interface switch reverts previous eth0"
+    assert_contains "$(cat "$tdir/root/run/dns.resolved.state")" "INTERFACE=wlan0" "resolved state records new wlan0 iface"
+}
+
+# 14. Malformed or partial config files are safely ignored.
+test_malformed_config_recovery() {
+    local tdir out rc bad
+    tdir="$(setup_env malformed_cfg openresolv)"
+    mkdir -p "$tdir/home/.config/dns"
+    for bad in "BROKEN_LINE" "UNKNOWN=1.1.1.1" "SERVERS=" "SERVERS=\"999.999.999.999\"" "SERVERS=\"1.1.1.1 bad\""; do
+        printf '%s\n' "$bad" > "$tdir/home/.config/dns/config"
+        out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+        assert_contains "$out" "Saved      : none" "malformed config '$bad' treated as unset in status"
+        rc=0; run_in_env "$tdir" dns on >/dev/null 2>&1 || rc=$?
+        assert_eq "$rc" "5" "malformed config '$bad' refuses dns on with exit 5"
+    done
+}
+
 test_install_single_command_and_legacy_warn
 test_cli_surface_and_unset_refusal
 test_home_first_and_validation
@@ -580,6 +677,11 @@ test_lock_contention
 test_uninstall_complete_and_missing_binary
 test_uninstall_honest_failure
 test_root_launchers
+test_shared_sync_check
+test_uninstall_parity
+test_signal_rollback
+test_resolved_interface_switch
+test_malformed_config_recovery
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
