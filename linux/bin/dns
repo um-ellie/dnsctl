@@ -249,12 +249,17 @@ run_uninstall() {
             log_dry "Would remove $resolved_state"
             removed_count=$((removed_count + 1))
         elif [ -n "$iface" ] && command -v resolvectl >/dev/null 2>&1; then
-            if shared_run_priv resolvectl revert "$iface" >/dev/null 2>&1; then
-                log_ok "Reverted systemd-resolved interface '$iface'"
+            local p_cap p_dns p_dom p_dr
+            p_cap="$(shared_read_kv "$resolved_state" "PREV_CAPTURED" || echo 0)"
+            p_dns="$(shared_read_kv "$resolved_state" "PREV_DNS" || true)"
+            p_dom="$(shared_read_kv "$resolved_state" "PREV_DOMAINS" || true)"
+            p_dr="$(shared_read_kv "$resolved_state" "PREV_DEFAULT_ROUTE" || true)"
+            if resolved_restore_link_state "$iface" "$p_cap" "$p_dns" "$p_dom" "$p_dr"; then
+                log_ok "Restored systemd-resolved interface '$iface'"
                 removed_count=$((removed_count + 1))
                 _u_rm_target "$resolved_state" "sudo rm -f \"$resolved_state\""
             else
-                log_fail "Failed to revert systemd-resolved interface '$iface'"
+                log_fail "Failed to restore exact prior systemd-resolved settings for interface '$iface'"
                 _u_add_remaining "systemd-resolved interface '$iface' (state: $resolved_state)" "sudo resolvectl revert $iface && sudo rm -f \"$resolved_state\""
             fi
         elif [ -n "$iface" ]; then
@@ -671,26 +676,27 @@ resolved_capture_link_state() {
 }
 
 # Restore prior systemd-resolved settings for <iface> from state values.
+# Uses shared_run_priv so both cmd_off (root) and run_uninstall (root or sudo) share this logic.
 # Returns 0 only if exact restoration succeeded.
 resolved_restore_link_state() {
     local iface="$1" captured="$2" prev_dns="$3" prev_domains="$4" prev_dr="$5"
     local ok=1
     local -a arr=()
-    resolvectl revert "$iface" >/dev/null 2>&1 || return 1
+    shared_run_priv resolvectl revert "$iface" >/dev/null 2>&1 || return 1
     if [ "$captured" != "1" ]; then
         log_warn "Prior DNS settings for '$iface' were not captured; ran 'resolvectl revert $iface' but exact prior state could not be guaranteed."
         return 1
     fi
     if [ -n "$prev_dns" ]; then
         read -ra arr <<< "$prev_dns"
-        resolvectl dns "$iface" "${arr[@]}" >/dev/null 2>&1 || ok=0
+        shared_run_priv resolvectl dns "$iface" "${arr[@]}" >/dev/null 2>&1 || ok=0
     fi
     if [ -n "$prev_domains" ]; then
         read -ra arr <<< "$prev_domains"
-        resolvectl domain "$iface" "${arr[@]}" >/dev/null 2>&1 || ok=0
+        shared_run_priv resolvectl domain "$iface" "${arr[@]}" >/dev/null 2>&1 || ok=0
     fi
     if [ "$prev_dr" = "yes" ] || [ "$prev_dr" = "no" ]; then
-        resolvectl default-route "$iface" "$prev_dr" >/dev/null 2>&1 || ok=0
+        shared_run_priv resolvectl default-route "$iface" "$prev_dr" >/dev/null 2>&1 || ok=0
     fi
     [ "$ok" -eq 1 ]
 }
@@ -855,6 +861,39 @@ backend_op() {
     esac
 }
 
+# Query one DNS server via dig and accept only NOERROR with at least one answer record.
+dig_server_ok() {
+    local srv="$1" out=""
+    out="$(timeout "$LOOKUP_TIMEOUT" dig +time="$LOOKUP_TIMEOUT" +tries=1 +nocmd +noall +comments +answer "@${srv}" "$TEST_DOMAIN" 2>/dev/null)" || return 1
+    [[ "$out" =~ status:[[:space:]]*NOERROR(,|[[:space:]]|$) ]] || return 1
+    if [[ "$out" =~ ANSWER:[[:space:]]*0([^0-9]|$) ]]; then
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -qEv '^(;|[[:space:]]*$)'
+}
+
+# Remove any active overrides belonging to managers other than <target_backend>.
+clear_other_active_backends() {
+    local target="$1" orig_backend="$BACKEND" mgr=""
+    local -a active_mgrs=()
+    mapfile -t active_mgrs < <(list_active_backends)
+    for mgr in "${active_mgrs[@]}"; do
+        [ "$mgr" = "$target" ] && continue
+        BACKEND="$mgr"
+        if backend_op remove; then
+            log_ok "Removed previous $mgr override before switching to $target."
+        else
+            local hint
+            hint="$(backend_recovery_hint "$mgr")"
+            BACKEND="$orig_backend"
+            log_fail "Failed to remove previous $mgr override before switching to $target."
+            [ -n "$hint" ] && printf '[INFO] Manual recovery command: %s\n' "$hint" >&2
+            exit "$EXIT_BACKEND"
+        fi
+    done
+    BACKEND="$orig_backend"
+}
+
 # Retry lookup up to <attempts> times with progressive backoff (0.2s, 0.5s).
 # Uses dig directly against configured servers when available; otherwise falls back to system lookup.
 check_lookup() {
@@ -872,7 +911,7 @@ check_lookup() {
     for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
         if [ "$use_dig" -eq 1 ]; then
             for srv in "${servers[@]}"; do
-                if timeout "$LOOKUP_TIMEOUT" dig +time="$LOOKUP_TIMEOUT" +tries=1 "@${srv}" "$TEST_DOMAIN" >/dev/null 2>&1; then
+                if dig_server_ok "$srv"; then
                     return 0
                 fi
             done
@@ -1032,6 +1071,7 @@ cmd_on() {
         [ -n "$chosen" ] || die "No personal DNS servers configured in $CONFIG_FILE. Run 'dns set <ip> [ip...]' first." "$EXIT_NOARGS"
     fi
     detect_backend || die "No supported DNS manager found (openresolv, NetworkManager, or systemd-resolved)." "$EXIT_NOMGR"
+    clear_other_active_backends "$BACKEND"
     read -ra servers <<< "$chosen"
     target="${servers[*]}"
     run_apply_transaction "" "${servers[@]}"
@@ -1143,7 +1183,9 @@ cmd_set() {
     fi
 
     local is_active=0
-    if detect_backend && backend_op status; then
+    local -a active_mgrs=()
+    mapfile -t active_mgrs < <(list_active_backends)
+    if [ "${#active_mgrs[@]}" -gt 0 ]; then
         is_active=1
     fi
 
@@ -1152,8 +1194,11 @@ cmd_set() {
         [ "$NO_VERIFY" -eq 1 ] && elev_args+=(--no-verify)
         elev_args+=("${pos[@]}")
         enter_mutation_context "${elev_args[@]}"
-        # Re-check active state under lock
-        if backend_op status; then
+        detect_backend || die "No supported DNS manager found (openresolv, NetworkManager, or systemd-resolved)." "$EXIT_NOMGR"
+        # Re-check active state across all managers under lock
+        mapfile -t active_mgrs < <(list_active_backends)
+        if [ "${#active_mgrs[@]}" -gt 0 ]; then
+            clear_other_active_backends "$BACKEND"
             run_apply_transaction persist_user_servers "${servers[@]}"
             local lookup_note="ok"
             if [ "$NO_VERIFY" -eq 1 ]; then
@@ -1301,11 +1346,28 @@ cmd_status() {
         mgr_line="$BACKEND"
     fi
     read_conf
+    local live_unreadable=0 res_active=0
     [ -r "$RESOLV_CONF" ] && active="$(filter_stub_servers "$(parse_nameservers < "$RESOLV_CONF")")"
-    if [ -z "$active" ] && [ -n "$expected" ]; then
+    for mgr in "${active_mgrs[@]}"; do
+        [ "$mgr" = "systemd-resolved" ] && res_active=1
+    done
+    if [ -z "$active" ] && [ "$res_active" -eq 1 ]; then
+        local res_iface="" r_dns=""
+        res_iface="$(shared_read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
+        if [ -n "$res_iface" ] && command -v resolvectl >/dev/null 2>&1 \
+            && r_dns="$(resolvectl dns "$res_iface" 2>/dev/null)"; then
+            r_dns="$(_resolved_parse_value "$r_dns")"
+            active="$(filter_stub_servers "$r_dns")"
+        fi
+        if [ -z "$active" ]; then
+            live_unreadable=1
+            log_warn "Could not read live DNS servers for systemd-resolved link '${res_iface:-unknown}' (expected: ${expected:-unknown})."
+        fi
+    fi
+    if [ -z "$active" ] && [ "$live_unreadable" -eq 0 ] && [ -n "$expected" ]; then
         active="$expected"
     fi
-    if [ -z "$active" ] && command -v resolvectl >/dev/null 2>&1; then
+    if [ -z "$active" ] && [ "$live_unreadable" -eq 0 ] && command -v resolvectl >/dev/null 2>&1; then
         local r_dns=""
         r_dns="$(resolvectl dns 2>/dev/null | sed -E 's/^[^:]*:[[:space:]]*//' | tr '\n' ' ' || true)"
         active="$(filter_stub_servers "$r_dns")"
@@ -1323,8 +1385,10 @@ cmd_status() {
         fi
         [ "$LAST_LOOKUP_METHOD" = "indirect" ] && lookup_line="${lookup_line} (indirect)"
     fi
+    local servers_display="${active:-none}"
+    [ "$live_unreadable" -eq 1 ] && servers_display="unreadable"
     printf 'Custom DNS : %s\nServers    : %s\nSaved      : %s\nConfig     : %s\nManager    : %s\nLookup     : %s\n' \
-        "$state" "${active:-none}" "${CFG_SERVERS:-none}" "$CONFIG_FILE" "$mgr_line" "$lookup_line"
+        "$state" "$servers_display" "${CFG_SERVERS:-none}" "$CONFIG_FILE" "$mgr_line" "$lookup_line"
     if [ "$state" = "on" ] && [ -n "$expected" ] && [ -n "$active" ]; then
         local exp_norm act_norm
         exp_norm="$(normalize_server_set "$expected")"

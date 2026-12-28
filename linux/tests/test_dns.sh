@@ -196,8 +196,9 @@ if [ -n "${MOCK_LOOKUP_SUCCEED_ON:-}" ]; then
     [ -f "$cnt_file" ] && c="$(cat "$cnt_file")"
     c=$((c + 1))
     echo "$c" > "$cnt_file"
-    [ "$c" -ge "$MOCK_LOOKUP_SUCCEED_ON" ] && exit 0 || exit 9
+    [ "$c" -ge "$MOCK_LOOKUP_SUCCEED_ON" ] && { printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; ANSWER: 1\nexample.com. 300 IN A 93.184.216.34\n'; exit 0; } || exit 9
 fi
+printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; ANSWER: 1\nexample.com. 300 IN A 93.184.216.34\n'
 exit 0
 EOF
     chmod +x "$tdir/bin/dig"
@@ -478,7 +479,7 @@ test_uninstall_complete_and_missing_binary() {
     printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=1.1.1.1\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
     printf '[global-dns-domain-*]\nservers=8.8.8.8\n' > "$tdir/root/etc/NetworkManager/conf.d/99-dnsctl.conf"
     touch "$tdir/root/run/NetworkManager/conf.d/99-dns.conf.Ab12Cd"
-    printf 'INTERFACE=eth0\nSERVERS=1.1.1.1\n' > "$tdir/root/run/dns.resolved.state"
+    printf 'INTERFACE=eth0\nSERVERS=1.1.1.1\nPREV_CAPTURED=1\nPREV_DNS=192.168.1.1\nPREV_DOMAINS=local\nPREV_DEFAULT_ROUTE=no\n' > "$tdir/root/run/dns.resolved.state"
     printf 'INTERFACE=eth1\nSERVERS=8.8.8.8\n' > "$tdir/root/run/dnsctl.resolved.state"
     touch "$tdir/root/run/dns.resolved.state.Xy98Zw"
     touch "$tdir/root/run/dns.lock" "$tdir/root/run/dnsctl.lock" "$tdir/root/etc/dnsctl.conf"
@@ -685,7 +686,7 @@ test_uninstall_parity() {
         printf 'nameserver 1.1.1.1\n' > "$tdir/root/run/resolvconf/interfaces/dns"
         printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=1.1.1.1\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
         touch "$tdir/root/run/NetworkManager/conf.d/99-dns.conf.Ab12Cd"
-        printf 'INTERFACE=eth0\nSERVERS=1.1.1.1\n' > "$tdir/root/run/dns.resolved.state"
+        printf 'INTERFACE=eth0\nSERVERS=1.1.1.1\nPREV_CAPTURED=1\nPREV_DNS=192.168.1.1\nPREV_DOMAINS=local\nPREV_DEFAULT_ROUTE=no\n' > "$tdir/root/run/dns.resolved.state"
         touch "$tdir/root/run/dns.lock"
         mkdir -p "$tdir/home/.config/dns"
         printf 'SERVERS="10.0.0.2"\n' > "$tdir/home/.config/dns/config"
@@ -883,8 +884,13 @@ if [ "\${MOCK_DIG_DEAD:-0}" = "1" ]; then
     exit 9
 fi
 if [ "\${MOCK_DIG_SECOND_ONLY:-0}" = "1" ]; then
-    [[ "\$*" == *"@10.10.10.2"* ]] && exit 0 || exit 9
+    if [[ "\$*" == *"@10.10.10.2"* ]]; then
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; ANSWER: 1\nexample.com. 300 IN A 93.184.216.34\n'
+        exit 0
+    fi
+    exit 9
 fi
+printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; ANSWER: 1\nexample.com. 300 IN A 93.184.216.34\n'
 exit 0
 EOF
     chmod +x "$tdir/bin/dig"
@@ -1113,6 +1119,109 @@ test_profiles_drift_version_completion() {
     assert_absent "$comp_file" "uninstall removes Bash completion file"
 }
 
+# 22. Regression: strict dig reply check (reject SERVFAIL, REFUSED, empty answer; accept NOERROR with answer).
+test_dig_strict_reply_validation() {
+    local tdir out rc=0
+    tdir="$(setup_env dig_strict openresolv)"
+    run_in_env "$tdir" dns set 10.50.0.1 >/dev/null
+
+    cat > "$tdir/bin/dig" <<'EOF'
+#!/usr/bin/env bash
+case "${MOCK_DIG_MODE:-ok}" in
+    servfail)
+        printf ';; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0\n'
+        exit 0 ;;
+    refused)
+        printf ';; ->>HEADER<<- opcode: QUERY, status: REFUSED, id: 1\n;; flags: qr rd; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 0\n'
+        exit 0 ;;
+    empty)
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 0\n'
+        exit 0 ;;
+    ok)
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\nexample.com.\t300\tIN\tA\t93.184.216.34\n'
+        exit 0 ;;
+esac
+EOF
+    chmod +x "$tdir/bin/dig"
+
+    rc=0; run_in_env "$tdir" MOCK_DIG_MODE=servfail dns on >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" "8" "dig SERVFAIL with exit 0 fails verification (exit 8)"
+
+    rc=0; run_in_env "$tdir" MOCK_DIG_MODE=refused dns on >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" "8" "dig REFUSED with exit 0 fails verification (exit 8)"
+
+    rc=0; run_in_env "$tdir" MOCK_DIG_MODE=empty dns on >/dev/null 2>&1 || rc=$?
+    assert_eq "$rc" "8" "dig NOERROR with empty answer fails verification (exit 8)"
+
+    rc=0; out="$(run_in_env "$tdir" MOCK_DIG_MODE=ok dns on 2>&1)" || rc=$?
+    assert_eq "$rc" "0" "dig NOERROR with answer succeeds (exit 0)"
+}
+
+# 23. Regression: dns set and dns on share list_active_backends and leave at most 1 active override.
+test_single_active_override_on_set_and_on() {
+    local tdir out
+    tdir="$(setup_env single_ovr all)"
+
+    # Seed stale NetworkManager override while openresolv is top detected manager
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.2.0.1\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
+    run_in_env "$tdir" dns set --no-verify 10.3.0.1 >/dev/null
+    assert_absent "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "dns set clears stale override from other manager"
+    assert_exists "$tdir/root/run/resolvconf/interfaces/dns" "dns set leaves only openresolv override active"
+    run_in_env "$tdir" dns off >/dev/null
+
+    # Seed stale systemd-resolved override while openresolv is top detected manager
+    printf 'INTERFACE=eth0\nSERVERS=10.4.0.1\nPREV_CAPTURED=1\nPREV_DNS=192.168.1.1\nPREV_DOMAINS=local\nPREV_DEFAULT_ROUTE=no\n' > "$tdir/root/run/dns.resolved.state"
+    out="$(run_in_env "$tdir" dns on --no-verify 2>&1)"
+    assert_absent "$tdir/root/run/dns.resolved.state" "dns on clears stale override from other manager"
+    assert_exists "$tdir/root/run/resolvconf/interfaces/dns" "dns on leaves only openresolv override active"
+}
+
+# 24. Regression: systemd-resolved status reads LIVE link servers (not saved values) and warns on drift / unreadable.
+test_resolved_live_drift_and_unreadable() {
+    local tdir out
+    tdir="$(setup_env res_live_drift systemd-resolved)"
+    printf 'nameserver 127.0.0.53\n' > "$tdir/root/etc/resolv.conf"
+    printf 'INTERFACE=wlan0\nSERVERS=10.77.0.1 10.77.0.2\nPREV_CAPTURED=1\nPREV_DNS=192.168.1.1\nPREV_DOMAINS=local\nPREV_DEFAULT_ROUTE=no\n' > "$tdir/root/run/dns.resolved.state"
+
+    # Live link servers differ from saved -> MUST show live and warn about drift
+    out="$(run_in_env "$tdir" MOCK_IFACE=wlan0 MOCK_PREV_DNS="192.168.99.1" dns status --fast 2>&1)"
+    assert_contains "$out" "192.168.99.1" "resolved status shows live servers instead of saved"
+    assert_contains "$out" "DNS drift detected" "resolved status warns on live drift"
+    assert_contains "$out" "10.77.0.1 10.77.0.2" "resolved drift warning shows expected servers"
+
+    # Live link servers unreadable -> MUST say so, NOT show saved values as live
+    cat > "$tdir/bin/resolvectl" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "status" ]; then exit 0; fi
+exit 1
+EOF
+    chmod +x "$tdir/bin/resolvectl"
+    out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+    assert_contains "$out" "Could not read live DNS servers" "resolved status warns when live servers unreadable"
+    assert_not_contains "$out" "Servers    : 10.77.0.1 10.77.0.2" "resolved status never substitutes saved servers as live"
+}
+
+# 25. Regression: uninstall uses same resolved_restore_link_state logic as off.
+test_uninstall_restores_resolved_prior_settings() {
+    local tdir out rc=0
+    tdir="$(setup_env uninst_res_restore systemd-resolved)"
+    printf 'INTERFACE=wlan0\nSERVERS=10.77.0.1\nPREV_CAPTURED=1\nPREV_DNS=192.168.10.1\nPREV_DOMAINS=home.lan\nPREV_DEFAULT_ROUTE=no\n' > "$tdir/root/run/dns.resolved.state"
+    out="$(run_in_env "$tdir" dns uninstall 2>&1)" || rc=$?
+    assert_eq "$rc" "0" "uninstall exits 0 when exact resolved restore succeeds"
+    assert_contains "$(cat "$tdir/log/calls.log")" "resolvectl revert wlan0" "uninstall reverts resolved link"
+    assert_contains "$(cat "$tdir/log/calls.log")" "resolvectl dns wlan0 192.168.10.1" "uninstall restores prior DNS"
+    assert_contains "$(cat "$tdir/log/calls.log")" "resolvectl domain wlan0 home.lan" "uninstall restores prior domains"
+    assert_contains "$(cat "$tdir/log/calls.log")" "resolvectl default-route wlan0 no" "uninstall restores prior default-route"
+    assert_absent "$tdir/root/run/dns.resolved.state" "uninstall removes resolved state file"
+
+    # Uncaptured prior state fails honestly with recovery command (matching off)
+    printf 'INTERFACE=eth0\nSERVERS=10.77.0.1\nPREV_CAPTURED=0\n' > "$tdir/root/run/dns.resolved.state"
+    rc=0; out="$(run_in_env "$tdir" bash "$UNINSTALL_SH" 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "uninstall exits 1 when exact prior state not captured"
+    assert_contains "$out" "could not be guaranteed" "uninstall reports unguaranteed restore honestly"
+    assert_contains "$out" "resolvectl revert eth0" "uninstall prints manual recovery command"
+}
+
 test_install_single_command_no_legacy
 test_cli_surface_and_unset_refusal
 test_home_first_and_validation
@@ -1133,6 +1242,10 @@ test_honest_signal_messages
 test_nm_ephemeral_and_etc_migration
 test_resolved_routing_stub_and_restore
 test_profiles_drift_version_completion
+test_dig_strict_reply_validation
+test_single_active_override_on_set_and_on
+test_resolved_live_drift_and_unreadable
+test_uninstall_restores_resolved_prior_settings
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
