@@ -2,11 +2,28 @@
 # Linux-only installer for dns (local clone or remote curl | bash).
 set -euo pipefail
 
-BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/main}"
+DEFAULT_REF="v1.0.0"
+BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/${DEFAULT_REF}}"
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
+
+download_and_validate() {
+    local url="$1" dest="$2"
+    if ! curl -fsSL "$url" -o "$dest"; then
+        printf '[FAIL] Download failed: %s\n' "$url" >&2
+        return 1
+    fi
+    if [ ! -s "$dest" ]; then
+        printf '[FAIL] Downloaded file is empty: %s\n' "$url" >&2
+        return 1
+    fi
+    if ! bash -n "$dest" >/dev/null 2>&1; then
+        printf '[FAIL] Downloaded file is invalid or incomplete: %s\n' "$url" >&2
+        return 1
+    fi
+}
 
 OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
 case "$OS_NAME" in
@@ -18,10 +35,10 @@ case "$OS_NAME" in
         trap 'rm -rf "$TMP_DIR"' EXIT
         mkdir -p "$TMP_DIR/bin"
         printf '[INFO] Downloading dns installer and executable from %s\n' "$BASE_URL"
-        curl -fsSL "$BASE_URL/linux/install.sh" -o "$TMP_DIR/install.sh"
-        curl -fsSL "$BASE_URL/linux/bin/dns" -o "$TMP_DIR/bin/dns"
+        download_and_validate "$BASE_URL/linux/install.sh" "$TMP_DIR/install.sh"
+        download_and_validate "$BASE_URL/linux/bin/dns" "$TMP_DIR/bin/dns"
         chmod +x "$TMP_DIR/install.sh" "$TMP_DIR/bin/dns"
-        exec bash "$TMP_DIR/install.sh" "$@"
+        bash "$TMP_DIR/install.sh" "$@"
         ;;
     *)
         printf 'Error: Unsupported OS (%s). Only Linux is supported.\n' "$OS_NAME" >&2

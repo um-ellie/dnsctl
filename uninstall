@@ -2,24 +2,41 @@
 # Linux-only uninstaller launcher for dns (local clone or remote curl | bash).
 set -euo pipefail
 
-BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/main}"
+DEFAULT_REF="v1.0.0"
+BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/${DEFAULT_REF}}"
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
+download_and_validate() {
+    local url="$1" dest="$2"
+    if ! curl -fsSL "$url" -o "$dest"; then
+        printf '[FAIL] Download failed: %s\n' "$url" >&2
+        return 1
+    fi
+    if [ ! -s "$dest" ]; then
+        printf '[FAIL] Downloaded file is empty: %s\n' "$url" >&2
+        return 1
+    fi
+    if ! bash -n "$dest" >/dev/null 2>&1; then
+        printf '[FAIL] Downloaded file is invalid or incomplete: %s\n' "$url" >&2
+        return 1
+    fi
+}
+
 OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
 case "$OS_NAME" in
     Linux)
-        if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/linux/uninstall.sh" ]; then
-            exec bash "$SCRIPT_DIR/linux/uninstall.sh" "$@"
+        if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/linux/bin/dns" ]; then
+            exec bash "$SCRIPT_DIR/linux/bin/dns" uninstall "$@"
         fi
         TMP_DIR="$(mktemp -d)"
         trap 'rm -rf "$TMP_DIR"' EXIT
-        printf '[INFO] Downloading self-contained dns uninstaller from %s\n' "$BASE_URL"
-        curl -fsSL "$BASE_URL/linux/uninstall.sh" -o "$TMP_DIR/uninstall.sh"
-        chmod +x "$TMP_DIR/uninstall.sh"
-        exec bash "$TMP_DIR/uninstall.sh" "$@"
+        printf '[INFO] Downloading dns executable from %s\n' "$BASE_URL"
+        download_and_validate "$BASE_URL/linux/bin/dns" "$TMP_DIR/dns"
+        chmod +x "$TMP_DIR/dns"
+        bash "$TMP_DIR/dns" uninstall "$@"
         ;;
     *)
         printf 'Error: Unsupported OS (%s). Only Linux is supported.\n' "$OS_NAME" >&2

@@ -10,25 +10,24 @@
 
 | بخش | نقش |
 | --- | --- |
-| `install` | راه‌انداز نصب مخصوص لینوکس: در صورت وجود `linux/install.sh` محلی آن را اجرا می‌کند، یا `linux/install.sh` و `linux/bin/dns` را با `curl` در پوشه موقت (`mktemp -d`) دانلود، اجرا و پاک می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
-| `linux/install.sh` | فقط فایل `$DNS_BIN_DIR/dns` (`0755`، پیش‌فرض `~/.local/bin/dns`) را بدون هیچ symlink قدیمی نصب می‌کند. مسیر نصب، مسیر تنظیمات Home، یادآوری `PATH` و هشدار فایل‌های قدیمی را چاپ می‌کند و هیچ فایل shell rc یا DNS سیستم را دستکاری نمی‌کند. |
-| `linux/bin/dns` | اسکریپت واحد Bash 4+ (`set -euo pipefail`) برای زیردستورهای `on`، `off`، `set`، `status`، `presets`، `uninstall` و `help` (بدون dispatch بر اساس `basename "$0"`). |
-| `uninstall` | راه‌انداز حذف مخصوص لینوکس هم‌شکل `install`: در صورت وجود `linux/uninstall.sh` محلی آن را اجرا می‌کند، یا **فقط** `linux/uninstall.sh` را با `curl` در پوشه موقت دانلود، اجرا (با انتقال گزینه‌هایی مثل `--dry-run`) و پاک می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
-| `linux/uninstall.sh` | حذف‌کننده ۱۰۰٪ مستقل (بدون نیاز به وجود یا سالم بودن `~/.local/bin/dns`). تغییرات فعال `openresolv`، `NetworkManager` و `systemd-resolved` (جدید و قدیمی) را برگردانده و ری‌لود می‌کند، همه فایل‌های برنامه، آثار قدیمی و فایل‌های موقت را پاک می‌کند، `$CONFIG_DIR` خالی را با `rmdir` حذف می‌کند، از `--dry-run` پشتیبانی می‌کند، در پایان راستی‌آزمایی انجام می‌دهد و اگر چیزی باقی بماند با دستورات دستی و کد `1` خارج می‌شود. |
+| `install` | راه‌انداز نصب مخصوص لینوکس: در صورت وجود `linux/install.sh` محلی آن را اجرا می‌کند، یا `linux/install.sh` و `linux/bin/dns` را با `curl -fsSL` از تگ انتشار (`v1.0.0`، قابل تغییر با `DNS_BASE_URL`) در پوشه موقت (`mktemp -d`) دانلود می‌کند، پیش از اجرا غیرخالی بودن و سلامت نحوی (`bash -n`) هر فایل را بررسی می‌کند، سپس `install.sh` را اجرا و پوشه موقت را در پایان پاک می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
+| `linux/install.sh` | فقط فایل `$DNS_BIN_DIR/dns` (`0755`، پیش‌فرض `~/.local/bin/dns`) را نصب می‌کند. مسیر نصب، مسیر تنظیمات Home و در صورت نیاز یادآوری `PATH` را چاپ می‌کند و هیچ فایل shell rc یا DNS سیستم را دستکاری نمی‌کند. |
+| `linux/bin/dns` | اسکریپت واحد Bash 4+ (`set -euo pipefail`) و تنها منبع منطق اجرا و حذف برای زیردستورهای `on`، `off`، `set`، `status`، `presets`، `uninstall` و `help`. |
+| `uninstall` | راه‌انداز حذف مخصوص لینوکس: در صورت وجود `linux/bin/dns` محلی دستور `uninstall` آن را اجرا می‌کند، یا `linux/bin/dns` را با `curl -fsSL` از تگ انتشار (`v1.0.0`، قابل تغییر با `DNS_BASE_URL`) در پوشه موقت دانلود، اعتبارسنجی (`-s` و `bash -n`) و اجرا می‌کند (با انتقال گزینه‌هایی مثل `--dry-run`) و پوشه موقت را در پایان پاک می‌کند. حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد کار می‌کند. سایر سیستم‌عامل‌ها را با کد `1` رد می‌کند. |
+| `linux/uninstall.sh` | پوسته نازک محلی که مستقیماً `linux/bin/dns uninstall "$@"` را صدا می‌زند و هیچ منطق تکراری حذف ندارد. |
 
 ## ۲. رفتار گام‌به‌گام
 
 ### نصب و به‌روزرسانی
 ۱. پوشه `$DNS_BIN_DIR` (پیش‌فرض: `$HOME/.local/bin`) را می‌سازد.
 ۲. فایل `linux/bin/dns` را با دسترسی `0755` در `$BIN_DIR/dns` کپی می‌کند.
-۳. هیچ پیوند نمادین قدیمی (`dnsctl`، `dns-on`، `dns-off`، `dns-set`، `dns-status`) **نمی‌سازد**.
-۴. به‌روزرسانی مشابه نصب مجدد است و فایل `~/.config/dns/config` شما دست‌نخورده می‌ماند.
-۵. پیام‌های `[OK]`/`[INFO]`/`[WARN]` تأیید می‌کنند که هیچ فایل راه‌اندازی پوسته یا تنظیم DNS سیستم تغییر نکرده است.
+۳. به‌روزرسانی مشابه نصب مجدد است و فایل `~/.config/dns/config` شما دست‌نخورده می‌ماند.
+۴. پیام‌های `[OK]`/`[INFO]`/`[WARN]` تأیید می‌کنند که هیچ فایل راه‌اندازی پوسته یا تنظیم DNS سیستم تغییر نکرده است.
 
 ### ذخیره‌سازی در Home و مدیریت امن `sudo`
 - فایل پیکربندی شخصی در `${DNS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/dns}/config` (پوشه `0700`، فایل `0600`) ذخیره می‌شود.
 - **هیچ فایل پیکربندی ماندگاری** در `/etc` ساخته نمی‌شود.
-- هنگام اجرا با `sudo` (`id -u` برابر `0` و مقدار غیرخالی و غیر `root` برای `SUDO_USER`)، برنامه و `linux/uninstall.sh` پوشه Home کاربر فراخواننده را از طریق `getent passwd "$SUDO_USER"` (با اعتبارسنجی مسیر مطلق و وجود پوشه) می‌یابند و از `/root` استفاده نمی‌کنند.
+- هنگام اجرا با `sudo` (`id -u` برابر `0` و مقدار غیرخالی و غیر `root` برای `SUDO_USER`)، برنامه پوشه Home کاربر فراخواننده را از طریق `getent passwd "$SUDO_USER"` (با اعتبارسنجی مسیر مطلق و وجود پوشه) می‌یابد و از `/root` استفاده نمی‌کند.
 - هنگام نوشتن `config`، وجود symlink در `$CONFIG_DIR` یا `$CONFIG_FILE` رد می‌شود (کد `10`) و در حالت `sudo` مالکیت `UID:GID` کاربر اصلی حفظ می‌شود.
 
 ### ترتیب تشخیص مدیر DNS
@@ -46,27 +45,30 @@
 ### `dns on [--no-verify]`
 ۱. هرگونه آرگومان موضعی را با کد `1` رد می‌کند.
 ۲. ابتدا `$CONFIG_FILE` را می‌خواند. اگر هنوز هیچ DNS شخصی معتبری ذخیره نشده باشد، فوراً متوقف می‌شود (کد `5`، **بدون** درخواست `sudo` و **بدون** استفاده از DNS عمومی شخص ثالث) و راهنمایی می‌کند ابتدا `dns set <ip>` را اجرا کنید.
-۳. در صورت نیاز با `sudo` دسترسی و قفل `/run/dns.lock` را می‌گیرد، دوباره `$CONFIG_FILE` کاربر فراخواننده را می‌خواند، مدیر DNS را تشخیص داده، سرورها را اعمال و `verify_lookup` را اجرا می‌کند:
-   - مگر با `--no-verify`، تا ۳ تلاش با مکث `0.2s` و `0.5s` و مهلت `1s` برای هر تلاش.
-   - در حالت `systemd-resolved` (و خالی بودن `DNS_ROOT`) از `resolvectl query "$TEST_DOMAIN"` و در سایر حالت‌ها از `getent hosts "$TEST_DOMAIN"` استفاده می‌کند.
-   - در صورت خطای اعمال (`7`)، خطای lookup (`8`) یا سیگنال `INT`/`TERM`/`HUP` (`9`)، دقیقاً به وضعیت قبلی بازمی‌گردد و نتیجه را شفاف اعلام می‌کند.
+۳. در صورت نیاز با `sudo` دسترسی می‌گیرد (فقط متغیرهای تنظیم‌شده از میان `DNS_TEST_DOMAIN`، `DNS_CONFIG_DIR`، `XDG_CONFIG_HOME` و `DNS_ROOT` منتقل می‌شوند)، قفل `/run/dns.lock` را می‌گیرد، دوباره `$CONFIG_FILE` کاربر فراخواننده را می‌خواند، مدیر DNS را تشخیص داده، سرورها را اعمال و بررسی lookup را اجرا می‌کند:
+   - مگر با `--no-verify`، تا ۳ تلاش با مکث `0.2s` و `0.5s` و مهلت `3s` برای هر تلاش.
+   - اگر `dig` در دسترس باشد، مستقیماً از هر سرور پیکربندی‌شده پرس‌وجو می‌کند (`dig +time=3 +tries=1 @<server>`) و در صورت پاسخ حداقل یکی موفق می‌شود.
+   - اگر `dig` نصب نباشد، به بررسی سیستم (`resolvectl query "$TEST_DOMAIN"` یا `getent hosts "$TEST_DOMAIN"`) بازمی‌گردد و صریحاً اعلام می‌کند که بررسی غیرمستقیم (`indirect`) است.
+   - در صورت خطای اعمال (`7`)، خطای lookup (`8`) یا سیگنال `INT`/`TERM`/`HUP` (`9`)، دقیقاً گزارش می‌دهد که چیزی تغییر نکرده، DNS قبلی بازیابی شده یا بازیابی ناموفق بوده است (به‌همراه دستور دستی).
 
 ### `dns off`
 ۱. با `sudo` دسترسی و قفل `/run/dns.lock` را می‌گیرد.
-۲. اگر نه ورودی جدید (`dns`) و نه ورودی قدیمی (`dnsctl`) فعال نباشد، `[SKIP] Custom DNS is already off` چاپ و با کد `0` خارج می‌شود.
-۳. ورودی فعال را حذف و مدیر DNS را فوراً ری‌لود یا بازگردانی می‌کند (`resolvconf -d`، حذف `99-dns.conf`/`99-dnsctl.conf` و `nmcli general reload conf`، یا `resolvectl revert <iface>` و حذف فایل وضعیت).
+۲. **همه** مدیران پشتیبانی‌شده (`openresolv`، `NetworkManager`، `systemd-resolved`) را برای override فعال (و هر فایل قدیمی مدیریت‌شده در `/etc/NetworkManager/conf.d/99-dns.conf`) بررسی می‌کند. اگر هیچ‌کدام فعال نباشند، `[SKIP] Custom DNS is already off` چاپ و با کد `0` خارج می‌شود.
+۳. همه overrideهای فعال را حذف و مدیر مربوطه را ری‌لود/بازگردانی می‌کند. در حالت `systemd-resolved`، تنظیمات قبلی لینک (`PREV_DNS`، `PREV_DOMAINS`، `PREV_DEFAULT_ROUTE`) بازگردانی می‌شوند؛ اگر بازیابی دقیق تضمین‌پذیر نباشد یا شکست بخورد، با کد `7` خارج شده و دستور بازیابی دستی را چاپ می‌کند.
 
-### `dns status [--fast]` و `dns presets`
-- `dns status [--fast]`: فقط‌خواندنی، بدون `sudo` و بدون قفل. ۶ خط چاپ می‌کند: `Custom DNS`، `Servers`، `Saved`، `Config`، `Manager` و `Lookup` (`ok`/`failed`/`skipped`). در صورت وجود `/etc/dnsctl.conf` یا override قدیمی `dnsctl` هشدار می‌دهد.
-- `dns presets`: فقط‌خواندنی و بدون `sudo`. پیش‌تنظیم‌های اختیاری (`cloudflare`، `google`، `quad9`) را نمایش می‌دهد.
+### `dns status [--fast]`، `dns presets`، `dns profiles`، `dns completion` و `dns --version`
+- `dns status [--fast]`: فقط‌خواندنی، بدون `sudo` و بدون قفل. همه مدیران پشتیبانی‌شده را بررسی می‌کند. نشانی‌های stub محلی (`127.0.0.53` و `127.0.0.54`) را فیلتر می‌کند تا سرورهای واقعی upstream نمایش داده شوند. در صورت تغییر سرورهای فعال توسط برنامه دیگر هنگام روشن بودن DNS، با `[WARN] DNS drift detected!` هر دو مقدار موردانتظار و واقعی را نشان می‌دهد (بدون تغییر سیستم). هنگام فعال بودن override در `/run/NetworkManager/conf.d` یادآوری می‌کند که با ریبوت پاک می‌شود.
+- `dns profiles [list|rm <name>]`: نمایش یا حذف پروفایل‌های نام‌دار ذخیره‌شده به‌شکل `PROFILE_<name>="..."` کنار `SERVERS="..."` در `$CONFIG_FILE` (بدون از دست رفتن تنظیمات قبلی). نام پروفایل باید با `^[A-Za-z][A-Za-z0-9_-]*$` مطابقت داشته باشد و با نام presetها (`cloudflare`، `google`، `quad9`) تداخل نداشته باشد.
+- `dns completion bash`: چاپ اسکریپت تکمیل خودکار Bash (در مسیر `${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/dns` نصب و هنگام uninstall حذف می‌شود؛ بدون ویرایش فایل‌های shell rc).
+- `dns --version` / `-V`: نمایش `dns v1.0.0` (مطابق با تگ انتشار).
 
-### حذف نصب (`dns uninstall`، `./uninstall`، `curl ... | bash`)
-هر دو مسیر `linux/uninstall.sh` و `dns uninstall` دقیقاً یک قرارداد مستقل را اجرا می‌کنند (با پشتیبانی از `--dry-run`):
-۱. **بازگردانی `openresolv`**: حذف رابط‌های فعال `dns` و قدیمی `dnsctl` با `resolvconf -d`.
-۲. **بازگردانی `NetworkManager`**: حذف `99-dns.conf`، قدیمی `99-dnsctl.conf` و فایل‌های موقت `*.??????`؛ اجرای `nmcli general reload conf` در صورت فعال بودن NetworkManager (یا چاپ `[WARN]` اگر متوقف است).
-۳. **بازگردانی `systemd-resolved`**: خواندن `INTERFACE=...` از `/run/dns.resolved.state` و `/run/dnsctl.resolved.state`، اجرای `resolvectl revert <iface>` و حذف فایل‌های وضعیت و موقت `*.??????`.
-۴. **حذف فایل‌های اجرا و قدیمی**: `/run/dns.lock`، `/run/dnsctl.lock`، `/etc/dnsctl.conf` و `/etc/dnsctl.conf.??????`.
-۵. **حذف باینری و میانبرهای قدیمی**: `$BIN_DIR/{dns,dnsctl,dns-on,dns-off,dns-set,dns-status}` (شامل symlinkهای شکسته).
+### حذف نصب (`dns uninstall`، `./uninstall`، `./linux/uninstall.sh`، `curl ... | bash`)
+تمام مسیرهای ورود، تابع واحد `run_uninstall` درون `linux/bin/dns` را اجرا می‌کنند (با پشتیبانی از `--dry-run`):
+۱. **بازگردانی `openresolv`**: حذف رابط فعال `dns` با `resolvconf -d dns`.
+۲. **بازگردانی `NetworkManager`**: حذف `99-dns.conf` و فایل‌های موقت `99-dns.conf.??????`؛ اجرای `nmcli general reload conf` در صورت فعال بودن NetworkManager (یا چاپ `[WARN]` اگر متوقف است).
+۳. **بازگردانی `systemd-resolved`**: خواندن `INTERFACE=...` از `/run/dns.resolved.state`، اجرای `resolvectl revert <iface>` و حذف فایل وضعیت و موقت `dns.resolved.state.??????`.
+۴. **حذف فایل قفل**: `/run/dns.lock`.
+۵. **حذف باینری کاربر**: `$BIN_DIR/dns` (شامل symlinkهای شکسته).
 ۶. **حذف تنظیمات Home**: `$CONFIG_DIR/config` و `$CONFIG_DIR/config.??????`؛ اجرای `rmdir "$CONFIG_DIR"` فقط در صورت خالی بودن (فایل‌های غیرمرتبط کاربر دست‌نخورده می‌مانند).
 ۷. **راستی‌آزمایی نهایی**: همه مسیرها و وضعیت بکندها دوباره بررسی می‌شوند. فقط در صورت تمیزی ۱۰۰٪ کد `0` برمی‌گردد؛ در غیر این صورت هر مورد باقیمانده به‌همراه دستور بازگردانی دستی چاپ و کد `1` بازگردانده می‌شود.
 
@@ -77,7 +79,7 @@
 | `DNS_BIN_DIR` | `$HOME/.local/bin` | مسیر نصب/حذف باینری |
 | `DNS_CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/dns` | پوشه پیکربندی هر کاربر در Home |
 | `DNS_TEST_DOMAIN` | `example.com` | دامنه تست lookup در `dns on`، `dns set` و `dns status` |
-| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/main` | نشانی پایه دانلود در `install` و `uninstall` |
+| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0` | بازنویسی نشانی پایه دانلود در `install` و `uninstall` |
 | `DNS_ROOT` | *(خالی)* | پیشوند ریشه برای تست ایزوله (`/etc`، `/run`، `/usr/sbin`، `/sbin`) |
 | `--no-verify` | *(غیرفعال)* | رد کردن تست lookup در `dns on` و `dns set` |
 | `--fast` | *(غیرفعال)* | رد کردن تست `1s` در `dns status` |
@@ -97,24 +99,39 @@
 | `/run/resolvconf/interfaces/dns` | ایجاد / حذف (توسط `resolvconf`) | ورودی گذرای `openresolv` | فقط در حالت روشن `dns on`؛ حذف در `dns off`، بازگشت یا uninstall |
 | `/run/dns.resolved.state` | ایجاد (`0644`) / حذف | وضعیت گذرای `systemd-resolved` | فقط در حالت روشن `dns on`؛ حذف در `dns off`، بازگشت یا uninstall |
 | `/etc/resolv.conf` | خواندن | نمایش `nameserver`های فعال | `dns status` |
-| مسیرهای قدیمی (`dnsctl`, `dns-*`, `/etc/dnsctl.conf*`, `99-dnsctl.conf*`, `/run/dnsctl.*`) | تشخیص / حذف | پاکسازی آثار نسخه‌های قبلی | فقط در uninstall (هرگز توسط `dns` ساخته نمی‌شوند) |
 
 ## ۵. تغییرات سیستم‌عامل و سطح دسترسی
 
 - **بدون نیاز به `root` / `sudo`**: `install`، `linux/install.sh`، `dns set` (در حالت خاموش)، `dns status`، `dns presets`، `dns help`، `dns on` در حالت تنظیم‌نشده (پیش از درخواست `sudo` متوقف می‌شود) و `--dry-run` روی فایل‌های کاربر.
-- **نیازمند `root` / `sudo`**: `dns on`، `dns off`، `dns set` (در حالت روشن)، و بازگردانی/حذف overrideها، قفل‌ها و فایل‌های قدیمی `/etc` در uninstall.
+- **نیازمند `root` / `sudo`**: `dns on`، `dns off`، `dns set` (در حالت روشن)، و بازگردانی/حذف overrideها و قفل در uninstall.
 - **سرویس‌ها و پوسته**: بدون systemd unit، بدون cron، بدون پردازش پس‌زمینه و بدون ویرایش فایل‌های shell rc.
 
-## ۶. ماندگاری پس از ریبوت و بازگردانی دستی
+## ۶. نکته امنیتی، ماندگاری پس از ریبوت و بازگردانی دستی
 
-- **پس از ریبوت ماندگار نیستند**: رابط `openresolv` (`dns`)، تنظیمات لینک `systemd-resolved` (`resolvectl dns` و `/run/dns.resolved.state`) و `/run/dns.lock`.
-- **پس از ریبوت ماندگار هستند**: `~/.config/dns/config` (در بوت به‌صورت خودکار فعال نمی‌شود) و `/etc/NetworkManager/conf.d/99-dns.conf` (در صورت فعال بودن NetworkManager تا اجرای `dns off` یا uninstall).
+- **محدودیت امنیتی (فایل اجرایی در Home + `sudo`)**: فایل `dns` در `$HOME/.local/bin/dns` نصب می‌شود و برای تغییر DNS سیستم با `sudo` اجرا می‌شود. هر برنامه‌ای که با دسترسی کاربر شما اجرا شود می‌تواند فایل‌های پوشه Home از جمله `~/.local/bin/dns` را تغییر دهد و در اجرای بعدی با دسترسی `root` اجرا شود.
+- **پس از ریبوت ماندگار نیستند**: رابط `openresolv` (`dns`)، فایل موقت NetworkManager (`/run/NetworkManager/conf.d/99-dns.conf`)، تنظیمات لینک `systemd-resolved` (`/run/dns.resolved.state`) و `/run/dns.lock`.
+- **پس از ریبوت ماندگار است**: `~/.config/dns/config` (در بوت به‌صورت خودکار فعال نمی‌شود). فایل‌های قدیمی مدیریت‌شده در `/etc/NetworkManager/conf.d/99-dns.conf` (که با `# Managed by dns; do not edit manually.` شروع می‌شوند) هنگام `on`، `off` و `uninstall` به‌صورت امن حذف می‌شوند؛ فایل‌های غیرمدیریت‌شده و symlinkها هرگز لمس نمی‌شوند.
 - **بازگردانی دستی** (در صورت شکست بازگردانی خودکار):
-  - `openresolv`: `sudo resolvconf -d dns` (قدیمی: `sudo resolvconf -d dnsctl`)
-  - `NetworkManager`: `sudo rm -f /etc/NetworkManager/conf.d/99-dns.conf /etc/NetworkManager/conf.d/99-dnsctl.conf && sudo nmcli general reload conf`
-  - `systemd-resolved`: `sudo resolvectl revert <iface> && sudo rm -f /run/dns.resolved.state /run/dnsctl.resolved.state`
+  - `openresolv`: `sudo resolvconf -d dns`
+  - `NetworkManager`: `sudo rm -f /run/NetworkManager/conf.d/99-dns.conf && sudo nmcli general reload conf`
+  - `systemd-resolved`: `sudo resolvectl revert <iface> && sudo rm -f /run/dns.resolved.state`
 
-## ۷. عیب‌یابی (کدهای خروج)
+## ۷. چک‌لیست تست دستی (سیستم واقعی)
+
+### سیستم واقعی با `NetworkManager`
+- [ ] `dns set <ip>` و `dns on` را اجرا کنید؛ مطمئن شوید `/run/NetworkManager/conf.d/99-dns.conf` ساخته شده و `/etc/NetworkManager/conf.d/99-dns.conf` ایجاد نشده است.
+- [ ] بررسی کنید `dns status` مقدار `Custom DNS : on`، سرورهای انتخابی و یادآوری پاک شدن پس از ریبوت را نمایش دهد.
+- [ ] (تست مهاجرت) یک فایل با سرصفحه `# Managed by dns; do not edit manually.` در `/etc/NetworkManager/conf.d/99-dns.conf` قرار دهید؛ `dns off` را اجرا کنید و مطمئن شوید حذف می‌شود در حالی که سایر فایل‌های `/etc/NetworkManager/conf.d/` دست‌نخورده می‌مانند.
+- [ ] دوباره `dns on` بزنید، سیستم را ریبوت کنید و مطمئن شوید `/run/NetworkManager/conf.d/99-dns.conf` حذف شده و `dns status` مقدار `Custom DNS : off` را نشان می‌دهد.
+
+### سیستم واقعی با `systemd-resolved`
+- [ ] خروجی اولیه `resolvectl status <iface>` (سرورهای قبلی، domainها و default-route) را یادداشت کنید.
+- [ ] `dns set <ip>` و `dns on` را اجرا کنید؛ مطمئن شوید `resolvectl status <iface>` سرورهای انتخابی، domain برابر `~.` و `DefaultRoute: yes` را نمایش می‌دهد.
+- [ ] بررسی کنید `dns status` سرورهای واقعی upstream را به‌جای `127.0.0.53` نشان دهد.
+- [ ] `dns off` را اجرا کنید؛ مطمئن شوید `resolvectl status <iface>` به تنظیمات قبلی بازگشته است.
+- [ ] دوباره `dns on` بزنید، سیستم را ریبوت کنید و مطمئن شوید `dns status` مقدار `Custom DNS : off` را نشان می‌دهد و لینک به DNS پیش‌فرض بازگشته است.
+
+## ۸. عیب‌یابی (کدهای خروج)
 
 | کد خروج | علت | راه‌حل |
 | --- | --- | --- |

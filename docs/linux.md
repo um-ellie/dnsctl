@@ -8,25 +8,24 @@ This document describes the exact behavior of `dns` on Linux, derived strictly f
 
 | Component | Role |
 | --- | --- |
-| `install` | Linux-only installer launcher: runs local `linux/install.sh` if present, or downloads `linux/install.sh` and `linux/bin/dns` via `curl` into a temporary directory (`mktemp -d`), executes `install.sh`, and removes the temporary directory on exit. Rejects non-Linux systems with exit code `1`. |
-| `linux/install.sh` | Installs only `$DNS_BIN_DIR/dns` (`0755`, default `~/.local/bin/dns`) with zero legacy symlinks. Prints exact installed paths, the Home config path, a `PATH` reminder if needed, and warnings if legacy `dnsctl`/`dns-*` files exist. Never edits shell rc files or DNS settings. |
-| `linux/bin/dns` | Single Bash 4+ CLI (`set -euo pipefail`) dispatching subcommands `on`, `off`, `set`, `status`, `presets`, `uninstall`, and `help` (no `basename "$0"` symlink dispatch). |
-| `uninstall` | Linux-only uninstaller launcher matching `install`: runs local `linux/uninstall.sh` if present, or downloads **only** `linux/uninstall.sh` via `curl` into a temporary directory (`mktemp -d`), executes it (forwarding flags like `--dry-run`), and cleans up on exit. Rejects non-Linux systems with exit code `1`. |
-| `linux/uninstall.sh` | 100% self-contained uninstaller (never relies on `~/.local/bin/dns` existing or working). Reverts and reloads/reverts active `openresolv`, `NetworkManager`, and `systemd-resolved` overrides (new and legacy), removes all app files, temp leftovers, and legacy artifacts, removes empty `$CONFIG_DIR` via `rmdir`, supports `--dry-run`, verifies complete cleanliness afterward, and exits `1` with manual recovery commands if anything remains. |
+| `install` | Linux-only installer launcher: runs local `linux/install.sh` if present, or downloads `linux/install.sh` and `linux/bin/dns` via `curl -fsSL` from the pinned release tag (`v1.0.0`, overridable via `DNS_BASE_URL`) into a temporary directory (`mktemp -d`), verifies each downloaded file is non-empty and passes `bash -n` before executing anything, runs `install.sh`, and removes the temporary directory on exit. Rejects non-Linux systems with exit code `1`. |
+| `linux/install.sh` | Installs only `$DNS_BIN_DIR/dns` (`0755`, default `~/.local/bin/dns`). Prints exact installed paths, the Home config path, and a `PATH` reminder if needed. Never edits shell rc files or DNS settings. |
+| `linux/bin/dns` | Single Bash 4+ CLI (`set -euo pipefail`) and single source of truth for all runtime and uninstall behavior, dispatching subcommands `on`, `off`, `set`, `status`, `presets`, `uninstall`, and `help`. |
+| `uninstall` | Linux-only uninstaller launcher: runs local `linux/bin/dns uninstall` if present, or downloads `linux/bin/dns` via `curl -fsSL` from the pinned release tag (`v1.0.0`, overridable via `DNS_BASE_URL`) into a temporary directory (`mktemp -d`), verifies the download is non-empty and passes `bash -n` before executing anything, runs `dns uninstall` (forwarding flags like `--dry-run`), and removes the temporary directory on exit. Works even if `~/.local/bin/dns` has already been deleted. Rejects non-Linux systems with exit code `1`. |
+| `linux/uninstall.sh` | Thin local wrapper delegating directly to `linux/bin/dns uninstall "$@"`. Contains zero duplicated uninstall logic. |
 
 ## 2. Step-by-Step Behavior
 
 ### Installation & Updating
 1. Creates `$DNS_BIN_DIR` (default: `$HOME/.local/bin`).
 2. Installs `linux/bin/dns` to `$BIN_DIR/dns` with mode `0755`.
-3. Does **not** create `dnsctl`, `dns-on`, `dns-off`, `dns-set`, or `dns-status` symlinks.
-4. Updating is identical to reinstalling: overwrites `$BIN_DIR/dns` without touching your personal config in `~/.config/dns/config`.
-5. Prints `[OK]`/`[INFO]`/`[WARN]` lines confirming no shell startup files or system DNS settings were modified, plus warnings if legacy files are present.
+3. Updating is identical to reinstalling: overwrites `$BIN_DIR/dns` without touching your personal config in `~/.config/dns/config`.
+4. Prints `[OK]`/`[INFO]`/`[WARN]` lines confirming no shell startup files or system DNS settings were modified.
 
 ### Home-First Config & Safe `sudo` Resolution
 - Persistent personal DNS configuration lives at `${DNS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/dns}/config` (dir mode `0700`, file mode `0600`).
 - Zero persistent app configuration files are written in `/etc`.
-- When running elevated via `sudo` (`id -u` is `0` and `SUDO_USER` is set and not `root`), `dns` and `linux/uninstall.sh` resolve the invoking user's Home directory via `getent passwd "$SUDO_USER"` (validating it is an absolute existing directory) instead of using `/root`.
+- When running elevated via `sudo` (`id -u` is `0` and `SUDO_USER` is set and not `root`), `dns` resolves the invoking user's Home directory via `getent passwd "$SUDO_USER"` (validating it is an absolute existing directory) instead of using `/root`.
 - When writing `config`, `dns` refuses symlinks at either `$CONFIG_DIR` or `$CONFIG_FILE` (exit `10`) and preserves the invoking user's `UID:GID` ownership when elevated.
 
 ### Backend Detection Order
@@ -44,28 +43,31 @@ This document describes the exact behavior of `dns` on Linux, derived strictly f
 ### `dns on [--no-verify]`
 1. Rejects positional arguments (exit `1`).
 2. Reads `$CONFIG_FILE`. If no valid personal DNS servers are saved, refuses immediately (exit `5`, **zero** `sudo` prompt, **zero** fallback to third-party public presets) and instructs you to run `dns set <ip> [ip...]` first.
-3. Elevates via `sudo` if non-root, acquires `flock` on `/run/dns.lock`, re-reads the invoking user's `$CONFIG_FILE`, detects backend (exit `3` if none), applies servers, and runs `verify_lookup`:
-   - Unless `--no-verify`, retries up to 3 times (`0.2s`, `0.5s` backoff, `1s` timeout per attempt).
-   - Uses `resolvectl query "$TEST_DOMAIN"` (when `systemd-resolved` and `DNS_ROOT` is empty) or `getent hosts "$TEST_DOMAIN"`.
-   - On apply failure (`7`), lookup failure (`8`), or signal `INT`/`TERM`/`HUP` (`9`), rolls back to the exact prior state and prints clearly whether previous DNS was restored.
+3. Elevates via `sudo` if non-root (forwarding only set variables from `DNS_TEST_DOMAIN`, `DNS_CONFIG_DIR`, `XDG_CONFIG_HOME`, and `DNS_ROOT`), acquires `flock` on `/run/dns.lock`, re-reads the invoking user's `$CONFIG_FILE`, detects backend (exit `3` if none), applies servers, and runs lookup verification:
+   - Unless `--no-verify`, retries up to 3 times (`0.2s`, `0.5s` backoff, `3s` timeout per attempt).
+   - When `dig` is available, queries each configured server directly (`dig +time=3 +tries=1 @<server>`) and succeeds if at least one answers.
+   - When `dig` is unavailable, falls back to system lookup (`resolvectl query "$TEST_DOMAIN"` when `systemd-resolved` and `DNS_ROOT` is empty, otherwise `getent hosts "$TEST_DOMAIN"`) and explicitly notes that the check is `indirect`.
+   - On apply failure (`7`), lookup failure (`8`), or signal `INT`/`TERM`/`HUP` (`9`), rolls back to the exact prior state and honestly reports whether nothing changed, previous DNS was restored, or rollback failed (with a manual recovery command).
 4. Prints `[OK]` lines showing enabled servers, manager, previous servers, active override path, config path, and lookup result.
 
 ### `dns off`
 1. Elevates via `sudo` if non-root and acquires `flock` on `/run/dns.lock`.
-2. Detects backend. If neither a new (`dns`) nor a legacy (`dnsctl`) override is active, prints `[SKIP] Custom DNS is already off` and exits `0` (idempotent).
-3. Removes active override(s) and reloads/reverts the manager immediately (`resolvconf -d dns` / `dnsctl`, removing `99-dns.conf` / `99-dnsctl.conf` + `nmcli general reload conf`, or `resolvectl revert <iface>` + removing `/run/dns.resolved.state` / `/run/dnsctl.resolved.state`).
+2. Inspects **all** supported managers (`openresolv`, `NetworkManager`, `systemd-resolved`) for active overrides (including any old tool-managed `/etc/NetworkManager/conf.d/99-dns.conf`). If none are active, prints `[SKIP] Custom DNS is already off` and exits `0` (idempotent).
+3. Removes every active override found and reloads/reverts each manager immediately, reporting which manager(s) were cleared. In `systemd-resolved` mode, restores the saved prior link settings (`PREV_DNS`, `PREV_DOMAINS`, `PREV_DEFAULT_ROUTE`); if exact restoration was not captured or fails, reports that honestly, exits `7`, and prints manual recovery command(s).
 
-### `dns status [--fast]` & `dns presets`
-- `dns status [--fast]`: Read-only, no `sudo`, no lock. Prints 6 lines: `Custom DNS`, `Servers`, `Saved`, `Config`, `Manager`, `Lookup` (`ok`/`failed`/`skipped`). Warns if legacy `/etc/dnsctl.conf` or a legacy `dnsctl` override exists.
-- `dns presets`: Read-only, no `sudo`. Lists optional built-in presets (`cloudflare`, `google`, `quad9`) and their IPs.
+### `dns status [--fast]`, `dns presets`, `dns profiles`, `dns completion`, `dns --version`
+- `dns status [--fast]`: Read-only, no `sudo`, no lock. Inspects all supported managers for active overrides. Filters out `systemd-resolved` local stub addresses (`127.0.0.53`, `127.0.0.54`) so `Servers` shows real upstream servers. Warns with `[WARN] DNS drift detected! Expected: ... | Actual: ...` if another program changed active servers while custom DNS is `on` (never modifies anything). Prints an `[INFO]` note when an ephemeral NetworkManager override is active under `/run/NetworkManager/conf.d` (does not survive reboot). Prints 6 lines: `Custom DNS`, `Servers`, `Saved`, `Config`, `Manager` (lists active manager(s) when on), `Lookup` (`ok`/`failed`/`skipped`, appending `(indirect)` when `dig` is unavailable).
+- `dns profiles [list|rm <name>]`: Lists or removes named profiles stored as `PROFILE_<name>="..."` alongside `SERVERS="..."` in `$CONFIG_FILE` (preserving existing config without data loss). Profile names must match `^[A-Za-z][A-Za-z0-9_-]*$` and cannot clash with presets (`cloudflare`, `google`, `quad9`).
+- `dns completion bash`: Prints the Bash tab completion script (installed user-locally to `${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/dns` by `linux/install.sh` and removed on uninstall; zero edits to shell rc files).
+- `dns --version` / `-V`: Prints `dns v1.0.0` (matching the release tag).
 
-### Uninstallation (`dns uninstall`, `./uninstall`, `curl ... | bash`)
-Both `linux/uninstall.sh` and `dns uninstall` implement the exact same self-contained flow (supporting `--dry-run`):
-1. **Reverts `openresolv`**: Removes active interfaces `dns` and legacy `dnsctl` via `resolvconf -d`.
-2. **Reverts `NetworkManager`**: Deletes `99-dns.conf`, legacy `99-dnsctl.conf`, and `*.??????` atomic temp leftovers; runs `nmcli general reload conf` if NetworkManager is running (or prints `[WARN]` if stopped).
-3. **Reverts `systemd-resolved`**: Reads `INTERFACE=...` from `/run/dns.resolved.state` and legacy `/run/dnsctl.resolved.state`, runs `resolvectl revert <iface>`, and deletes the state files and `*.??????` leftovers.
-4. **Deletes runtime & legacy files**: `/run/dns.lock`, `/run/dnsctl.lock`, `/etc/dnsctl.conf`, and `/etc/dnsctl.conf.??????`.
-5. **Deletes binaries & legacy shortcuts**: `$BIN_DIR/{dns,dnsctl,dns-on,dns-off,dns-set,dns-status}` (including broken symlinks).
+### Uninstallation (`dns uninstall`, `./uninstall`, `./linux/uninstall.sh`, `curl ... | bash`)
+All entry points execute `run_uninstall` inside `linux/bin/dns` (supporting `--dry-run`):
+1. **Reverts `openresolv`**: Removes active interface `dns` via `resolvconf -d dns`.
+2. **Reverts `NetworkManager`**: Deletes `99-dns.conf` and `99-dns.conf.??????` atomic temp leftovers; runs `nmcli general reload conf` if NetworkManager is running (or prints `[WARN]` if stopped).
+3. **Reverts `systemd-resolved`**: Reads `INTERFACE=...` from `/run/dns.resolved.state`, runs `resolvectl revert <iface>`, and deletes the state file and `dns.resolved.state.??????` leftovers.
+4. **Deletes runtime lock**: `/run/dns.lock`.
+5. **Deletes user binary**: `$BIN_DIR/dns` (including broken symlinks).
 6. **Deletes Home config**: `$CONFIG_DIR/config` and `$CONFIG_DIR/config.??????`; runs `rmdir "$CONFIG_DIR"` only if empty (unrelated user files are preserved with `[SKIP]`).
 7. **Verifies cleanliness**: Re-checks every path and active backend state. Prints `[OK] Verified: ...` (or `[SKIP] Nothing to remove...`) and exits `0` only if 100% clean; otherwise lists every remaining item with exact manual recovery commands and exits `1`.
 
@@ -76,7 +78,7 @@ Both `linux/uninstall.sh` and `dns uninstall` implement the exact same self-cont
 | `DNS_BIN_DIR` | `$HOME/.local/bin` | Target install/uninstall directory |
 | `DNS_CONFIG_DIR` | `${XDG_CONFIG_HOME:-$HOME/.config}/dns` | Per-user configuration directory in Home |
 | `DNS_TEST_DOMAIN` | `example.com` | Domain used by lookup verification (`dns on`, `dns set`, `dns status`) |
-| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/main` | Base URL for remote `install` and `uninstall` |
+| `DNS_BASE_URL` | `https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.0` | Base URL override for remote `install` and `uninstall` |
 | `DNS_ROOT` | *(empty)* | Root prefix override for isolated testing (`/etc`, `/run`, `/usr/sbin`, `/sbin`) |
 | `--no-verify` | *(off)* | Skips lookup verification on `dns on` and `dns set` |
 | `--fast` | *(off)* | Skips the `1s` lookup probe in `dns status` |
@@ -96,24 +98,39 @@ Both `linux/uninstall.sh` and `dns uninstall` implement the exact same self-cont
 | `/run/resolvconf/interfaces/dns` | Create / Delete (via `resolvconf`) | Transient `openresolv` entry | Only while `dns on` (`openresolv`); deleted on `dns off`, rollback, uninstall |
 | `/run/dns.resolved.state` | Create (`0644`) / Delete | Transient `systemd-resolved` state | Only while `dns on` (`systemd-resolved`); deleted on `dns off`, rollback, uninstall |
 | `/etc/resolv.conf` | Read | Active nameservers for `dns status` | `dns status` |
-| Legacy paths (`dnsctl`, `dns-*`, `/etc/dnsctl.conf*`, `99-dnsctl.conf*`, `/run/dnsctl.*`) | Detect / Delete | Cleanup from prior `dnsctl` versions | Uninstall only (never created by `dns`) |
 
 ## 5. OS Changes & Privilege Requirements
 
 - **No `root` / `sudo` required**: `install`, `linux/install.sh`, `dns set` (when custom DNS is off), `dns status`, `dns presets`, `dns help`, `dns on` when unset (refuses before elevating), and `--dry-run` on local user files.
-- **`root` / `sudo` required**: `dns on`, `dns off`, `dns set` (when custom DNS is active), and uninstall reversion/removal of system-level overrides, locks, or legacy `/etc` files.
+- **`root` / `sudo` required**: `dns on`, `dns off`, `dns set` (when custom DNS is active), and uninstall reversion/removal of system-level overrides or locks.
 - **Services & Shell**: Zero systemd units, zero cron jobs, zero daemons, zero edits to shell rc files.
 
-## 6. Reboot Persistence & Manual Reversion
+## 6. Security Trade-Off, Reboot Persistence & Manual Reversion
 
-- **Does NOT persist across reboot**: `openresolv` interface (`dns`), `systemd-resolved` per-link DNS (`resolvectl dns` and `/run/dns.resolved.state`), and `/run/dns.lock`.
-- **DOES persist across reboot**: `~/.config/dns/config` (never auto-applied on boot), and `/etc/NetworkManager/conf.d/99-dns.conf` (when `NetworkManager` is active, until `dns off` or uninstall).
+- **Security trade-off (Home executable + `sudo`)**: The `dns` executable lives in `$HOME/.local/bin/dns` and re-runs itself with `sudo` for system DNS changes. Any program running as your user can modify files in your Home directory—including `~/.local/bin/dns`—and execute arbitrary code as root the next time `sudo` is invoked.
+- **Does NOT persist across reboot**: `openresolv` interface (`dns`), NetworkManager drop-in (`/run/NetworkManager/conf.d/99-dns.conf`), `systemd-resolved` per-link overrides (`/run/dns.resolved.state`), and `/run/dns.lock`.
+- **DOES persist across reboot**: `~/.config/dns/config` (never auto-applied on boot). Old tool-managed `/etc/NetworkManager/conf.d/99-dns.conf` files (starting with `# Managed by dns; do not edit manually.`) are detected and safely removed on `on`, `off`, and `uninstall`; unmanaged files and symlinks in `/etc/NetworkManager/conf.d` are never touched.
 - **Manual reversion** (if automated reversion cannot run):
-  - `openresolv`: `sudo resolvconf -d dns` (legacy: `sudo resolvconf -d dnsctl`)
-  - `NetworkManager`: `sudo rm -f /etc/NetworkManager/conf.d/99-dns.conf /etc/NetworkManager/conf.d/99-dnsctl.conf && sudo nmcli general reload conf`
-  - `systemd-resolved`: `sudo resolvectl revert <iface> && sudo rm -f /run/dns.resolved.state /run/dnsctl.resolved.state`
+  - `openresolv`: `sudo resolvconf -d dns`
+  - `NetworkManager`: `sudo rm -f /run/NetworkManager/conf.d/99-dns.conf && sudo nmcli general reload conf`
+  - `systemd-resolved`: `sudo resolvectl revert <iface> && sudo rm -f /run/dns.resolved.state`
 
-## 7. Troubleshooting (Exit Codes)
+## 7. Manual Test Checklist (Real Systems)
+
+### Real `NetworkManager` System
+- [ ] Run `dns set <ip>` and `dns on`; confirm `/run/NetworkManager/conf.d/99-dns.conf` exists and `/etc/NetworkManager/conf.d/99-dns.conf` is not created.
+- [ ] Confirm `dns status` shows `Custom DNS : on`, your chosen servers, and notes that the `/run/NetworkManager/conf.d` override does not survive a reboot.
+- [ ] (Migration check) Place a tool-managed `# Managed by dns; do not edit manually.` file at `/etc/NetworkManager/conf.d/99-dns.conf`; run `dns off` and verify it is removed while any unrelated file in `/etc/NetworkManager/conf.d/` stays untouched.
+- [ ] Re-enable with `dns on`, reboot the machine, and confirm `/run/NetworkManager/conf.d/99-dns.conf` is gone and `dns status` reports `Custom DNS : off`.
+
+### Real `systemd-resolved` System
+- [ ] Record baseline output of `resolvectl status <iface>` (prior DNS servers, domains, and default-route).
+- [ ] Run `dns set <ip>` and `dns on`; confirm `resolvectl status <iface>` shows your chosen servers, domain `~.`, and `DefaultRoute: yes`.
+- [ ] Confirm `dns status` shows the real upstream DNS server(s) instead of `127.0.0.53`.
+- [ ] Run `dns off`; confirm `resolvectl status <iface>` matches your baseline settings.
+- [ ] Re-enable with `dns on`, reboot the machine, and confirm `dns status` reports `Custom DNS : off` and the link uses its default DNS again.
+
+## 8. Troubleshooting (Exit Codes)
 
 | Exit Code | Cause | Resolution |
 | --- | --- | --- |
