@@ -1,3 +1,14 @@
+
+
+
+> **This project has been replaced by [dnsvia](https://github.com/um-ellie/dnsvia),
+> a complete rewrite in Go. This repository is archived and no longer maintained.**
+
+
+
+
+
+
 <div align="center">
 
 <img src="assets/banner.svg" alt="dnsctl — Personal DNS for Linux, under your control" width="100%">
