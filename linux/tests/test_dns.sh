@@ -107,7 +107,8 @@ fi
 [ -n "${MOCK_LOG:-}" ] && printf 'nmcli %s\n' "$*" >> "$MOCK_LOG"
 [ "${MOCK_NM_FAIL:-0}" = "1" ] && exit 1
 if [ "${1:-}" = "general" ] && [ "${2:-}" = "reload" ]; then
-    DROPIN="${DNS_ROOT}/run/NetworkManager/conf.d/99-dns.conf"
+    DROPIN="${DNS_ROOT}/run/NetworkManager/conf.d/99-dnsctl.conf"
+        [ -f "$DROPIN" ] || DROPIN="${DNS_ROOT}/run/NetworkManager/conf.d/99-dns.conf"
     if [ -f "$DROPIN" ]; then
         srvs="$(sed -n 's/^servers=//p' "$DROPIN" | tr ',' ' ')"
         { for s in $srvs; do printf 'nameserver %s\n' "$s"; done; } > "${DNS_ROOT}/etc/resolv.conf"
@@ -234,7 +235,7 @@ run_in_env() {
     local tdir="$1"; shift
     env \
         HOME="$tdir/home" \
-        DNS_ROOT="$tdir/root" \
+        DNS_TEST_MODE=1 DNS_ROOT="$tdir/root" \
         DNS_BIN_DIR="$tdir/localbin" \
         DNS_CONFIG_DIR="$tdir/home/.config/dns" \
         MOCK_LOG="$tdir/log/calls.log" \
@@ -254,6 +255,8 @@ test_install_single_command_no_legacy() {
     assert_contains "$out" "[OK] Installed" "install prints [OK] installed"
     assert_contains "$out" "No shell startup files or system DNS settings were modified" "install confirms no shell/DNS edits"
     assert_contains "$out" "$tdir/home/.config/dns/config" "install prints Home config path"
+    assert_exists "$tdir/home/.local/share/dns/install-manifest" "install writes install manifest"
+    assert_contains "$(cat "$tdir/home/.local/share/dns/install-manifest")" "BIN_FILE=$tdir/localbin/dns" "manifest records binary path"
     assert_not_contains "$out" "Legacy" "install does not warn about legacy artifacts"
     assert_exists "$tdir/localbin/dnsctl" "install leaves legacy dnsctl untouched"
     assert_exists "$tdir/localbin/dns-on" "install leaves legacy dns-on untouched"
@@ -274,7 +277,7 @@ test_cli_surface_and_unset_refusal() {
     local tdir out rc
     tdir="$(setup_env cli_surface)"
     out="$(run_in_env "$tdir" dns help 2>&1)"
-    assert_contains "$out" "dns <on|off|set|status|presets|profiles|completion|uninstall|help>" "help shows unified dns commands"
+    assert_contains "$out" "dns <on|off|set|status|presets|profiles|recover|completion|uninstall|help>" "help shows unified dns commands"
     out="$(run_in_env "$tdir" dns presets 2>&1)"
     assert_contains "$out" "cloudflare" "presets lists cloudflare"
     assert_contains "$out" "quad9" "presets lists quad9"
@@ -326,9 +329,9 @@ test_home_first_and_validation() {
     # Two-user isolation via different HOME + DNS_CONFIG_DIR
     local u2="$tdir/home2"
     mkdir -p "$u2"
-    env HOME="$u2" DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
+    env HOME="$u2" DNS_TEST_MODE=1 DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
         PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" dns set 192.168.50.53 >/dev/null
-    out="$(env HOME="$u2" DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
+    out="$(env HOME="$u2" DNS_TEST_MODE=1 DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
         PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" dns status --fast 2>&1)"
     assert_contains "$out" "Saved      : 192.168.50.53" "second user has isolated Home config"
     out="$(run_in_env "$tdir" dns status --fast 2>&1)"
@@ -350,7 +353,7 @@ test_home_first_and_validation() {
     tdir_sp="$(setup_env spaces_home)"
     sp_home="$tdir_sp/my home dir"
     mkdir -p "$sp_home"
-    out="$(env HOME="$sp_home" DNS_ROOT="$tdir_sp/root" DNS_BIN_DIR="$sp_home/.local/bin" \
+    out="$(env HOME="$sp_home" DNS_TEST_MODE=1 DNS_ROOT="$tdir_sp/root" DNS_BIN_DIR="$sp_home/.local/bin" \
         PATH="$tdir_sp/bin:$tdir_sp/localbin:/usr/bin:/bin" "$DNS_BIN" set ::ffff:1.1.1.1 2>&1)"
     assert_exists "$sp_home/.config/dns/config" "handles spaces in HOME path and IPv4-mapped IPv6"
     assert_contains "$out" "::ffff:1.1.1.1" "prints saved IPv4-mapped IPv6"
@@ -366,7 +369,7 @@ test_sudo_user_home_resolution() {
     printf 'SERVERS="10.20.30.40"\n' > "$invoker/.config/dns/config"
     out="$(env HOME="$root_home" SUDO_USER="alice" \
         MOCK_PASSWD_LINE="alice:x:1001:1001:Alice:$invoker:/bin/bash" \
-        DNS_ROOT="$tdir/root" MOCK_LOG="$tdir/log/calls.log" \
+        DNS_TEST_MODE=1 DNS_ROOT="$tdir/root" MOCK_LOG="$tdir/log/calls.log" \
         PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" \
         dns on --no-verify 2>&1)"
     assert_contains "$out" "Custom DNS enabled: 10.20.30.40" "SUDO_USER resolves invoking user's Home config"
@@ -394,7 +397,7 @@ test_backends_and_rollback() {
     rc=0; out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.9.9.9 2>&1)" || rc=$?
     assert_eq "$rc" "8" "lookup failure exits 8"
     assert_contains "$out" "rolled back" "lookup failure prints rollback confirmation"
-    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns")" "10.1.1.1" "rollback preserves prior openresolv IP"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.1.1" "rollback preserves prior openresolv IP"
     # Retry succeeds on attempt 2
     out="$(run_in_env "$tdir" MOCK_LOOKUP_SUCCEED_ON=2 dns set 10.2.2.2 2>&1)"
     assert_contains "$out" "Saved personal DNS: 10.2.2.2" "retry lookup succeeds on attempt 2"
@@ -412,13 +415,13 @@ test_backends_and_rollback() {
     rc=0; out="$(run_in_env "$tdir" dns set --no-verify 10.4.4.4 2>&1)" || rc=$?
     assert_eq "$rc" "10" "active config symlink write failure exits 10"
     assert_contains "$out" "previous DNS restored" "active config write failure reports rollback"
-    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns")" "10.2.2.2" "write failure rolls back openresolv IP"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.2.2.2" "write failure rolls back openresolv IP"
     assert_eq "$(cat "$victim_act")" "KEEP" "active symlink victim file untouched"
     rm -f "$tdir/home/.config/dns/config"
     mv "$tdir/home/.config/dns/config.saved" "$tdir/home/.config/dns/config"
     out="$(run_in_env "$tdir" dns off 2>&1)"
     assert_contains "$out" "Custom DNS disabled" "openresolv disabled cleanly"
-    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "openresolv interface removed"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns-personal" "openresolv interface removed"
     out="$(run_in_env "$tdir" dns off 2>&1)"
     assert_contains "$out" "[SKIP] Custom DNS is already off" "dns off is idempotent"
 
@@ -427,11 +430,11 @@ test_backends_and_rollback() {
     run_in_env "$tdir" dns set 2001:4860:4860::8888 8.8.8.8 >/dev/null
     out="$(run_in_env "$tdir" dns on --no-verify 2>&1)"
     assert_contains "$out" "Manager: NetworkManager" "NM backend enabled"
-    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "NM drop-in created under /run"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "NM drop-in created under /run"
     assert_absent "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf" "NM drop-in NOT created under /etc"
     assert_contains "$out" "skipped (--no-verify)" "output notes skipped verification"
     out="$(run_in_env "$tdir" dns off 2>&1)"
-    assert_absent "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "NM drop-in removed on off"
+    assert_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "NM drop-in removed on off"
     assert_contains "$(cat "$tdir/log/calls.log")" "nmcli general reload conf" "NM reloaded on off"
 
     # systemd-resolved
@@ -450,11 +453,11 @@ test_lock_contention() {
     local tdir rc out
     tdir="$(setup_env lock_test)"
     run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
-    mkdir -p "$tdir/root/run"
+    mkdir -p "$tdir/root/run/dnsctl"
     (
         flock -x 9
         sleep 1
-    ) 9>"$tdir/root/run/dns.lock" &
+    ) 9<"$tdir/root/run/dnsctl" &
     local holder=$!
     sleep 0.1
     rc=0; out="$(run_in_env "$tdir" dns on --no-verify 2>&1)" || rc=$?
@@ -506,7 +509,6 @@ test_uninstall_complete_and_missing_binary() {
         "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" \
         "$tdir/root/run/NetworkManager/conf.d/99-dns.conf.Ab12Cd" \
         "$tdir/root/run/dns.resolved.state" "$tdir/root/run/dns.resolved.state.Xy98Zw" \
-        "$tdir/root/run/dns.lock" \
         "$tdir/home/.config/dns/config" "$tdir/home/.config/dns/config.Za34Bc" \
         "$tdir/home/.config/dns"; do
         assert_absent "$p" "removed $p"
@@ -522,6 +524,7 @@ test_uninstall_complete_and_missing_binary() {
         assert_exists "$lp" "legacy file untouched: $lp"
     done
 
+    assert_exists "$tdir/root/run/dns.lock" "transient lock file intentionally left in place (tmpfs)"
     # Idempotent second run
     out="$(run_in_env "$tdir" bash "$UNINSTALL_SH" 2>&1)"
     assert_contains "$out" "[SKIP] Nothing to remove" "second uninstall is idempotent"
@@ -543,11 +546,17 @@ test_uninstall_honest_failure() {
     local tdir out rc
     tdir="$(setup_env uninst_fail)"
     printf 'nameserver 1.1.1.1\n' > "$tdir/root/run/resolvconf/interfaces/dns"
-    rc=0; out="$(run_in_env "$tdir" MOCK_UID=1000 MOCK_RC_FAIL=1 MOCK_SUDO_FAIL=1 bash "$UNINSTALL_SH" 2>&1)" || rc=$?
+    rc=0; out="$(run_in_env "$tdir" MOCK_RC_FAIL=1 bash "$UNINSTALL_SH" 2>&1)" || rc=$?
     assert_eq "$rc" "1" "uninstall exits 1 when reversion fails"
     assert_contains "$out" "[FAIL] Uninstall incomplete" "uninstall reports incomplete status"
     assert_contains "$out" "sudo resolvconf -d dns" "uninstall prints manual recovery command"
     assert_not_contains "$out" "Verified: all DNS overrides restored" "uninstall does not claim false success"
+
+    # Elevation failure also fails honestly and leaves the override in place
+    rc=0; out="$(run_in_env "$tdir" MOCK_UID=1000 MOCK_SUDO_FAIL=1 bash "$UNINSTALL_SH" 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "uninstall exits 1 when sudo elevation fails"
+    assert_not_contains "$out" "Verified: all DNS overrides restored" "sudo-failed uninstall does not claim false success"
+    assert_exists "$tdir/root/run/resolvconf/interfaces/dns" "sudo-failed uninstall leaves override untouched"
 
     # NetworkManager stopped: removes drop-in and warns live reload skipped
     tdir="$(setup_env uninst_nm_stopped)"
@@ -590,6 +599,7 @@ url=""; out=""
 while [ \$# -gt 0 ]; do
     case "\$1" in
         -o) out="\$2"; shift 2 ;;
+        --proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;;
         -*) shift ;;
         *) url="\$1"; shift ;;
     esac
@@ -621,11 +631,11 @@ EOF
     chmod +x "$tdir/bin/uname" "$tdir/bin/curl"
     rm -f "$tdir/localbin/dns"
 
-    # Default URL uses pinned tag v1.0.1, not main
+    # Default URL uses pinned tag v1.0.2, not main
     out="$(run_in_env "$tdir" bash -s < "$INSTALL_ROOT" 2>&1)"
     assert_exists "$tdir/localbin/dns" "remote curl install installs dns"
     assert_contains "$out" "[OK] Installed" "remote install prints [OK]"
-    assert_contains "$(cat "$curl_log")" "/v1.0.1/linux/install.sh" "remote install defaults to tagged release v1.0.1"
+    assert_contains "$(cat "$curl_log")" "/v1.0.2/linux/install.sh" "remote install defaults to tagged release v1.0.2"
     assert_not_contains "$(cat "$curl_log")" "/main/" "remote install does not download from main"
 
     # DNS_BASE_URL override is honored
@@ -643,7 +653,7 @@ EOF
     assert_absent "$tdir/localbin/dns" "remote curl uninstall removes installed dns"
     assert_absent "$tdir/home/.config/dns/config" "remote curl uninstall removes config"
     assert_contains "$out" "[OK] Verified:" "remote curl uninstall verifies clean state"
-    assert_contains "$(cat "$curl_log")" "/v1.0.1/linux/bin/dns" "remote uninstall defaults to tagged release v1.0.1"
+    assert_contains "$(cat "$curl_log")" "/v1.0.2/linux/bin/dns" "remote uninstall defaults to tagged release v1.0.2"
 
     # Remote uninstall WITHOUT dns installed (already deleted)
     mkdir -p "$tdir/home/.config/dns"
@@ -705,6 +715,7 @@ test_uninstall_parity() {
     out_sh="$(run_in_env "$d_sh" bash "$UNINSTALL_SH" --dry-run 2>&1)"
     out_root="$(run_in_env "$d_root" bash "$UNINSTALL_ROOT" --dry-run 2>&1)"
     assert_eq "${out_cli//$d_cli/<TDIR>}" "${out_sh//$d_sh/<TDIR>}" "uninstall.sh --dry-run output parity"
+    out_root="${out_root#*$'\n'}"
     assert_eq "${out_cli//$d_cli/<TDIR>}" "${out_root//$d_root/<TDIR>}" "root uninstall --dry-run output parity"
 
     out_cli="$(run_in_env "$d_cli" dns uninstall 2>&1)" || rc_cli=$?
@@ -713,6 +724,7 @@ test_uninstall_parity() {
     assert_eq "$rc_cli" "$rc_sh" "uninstall.sh exit code parity on clean run"
     assert_eq "$rc_cli" "$rc_root" "root uninstall exit code parity on clean run"
     assert_eq "${out_cli//$d_cli/<TDIR>}" "${out_sh//$d_sh/<TDIR>}" "uninstall.sh output parity on clean run"
+    out_root="${out_root#*$'\n'}"
     assert_eq "${out_cli//$d_cli/<TDIR>}" "${out_root//$d_root/<TDIR>}" "root uninstall output parity on clean run"
     assert_exists "$d_cli/home/.config/dns/notes.txt" "cli uninstall preserves unrelated file"
     assert_exists "$d_sh/home/.config/dns/notes.txt" "wrapper uninstall preserves unrelated file"
@@ -737,7 +749,7 @@ EOF
     out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.9.9.9 2>&1)" || rc=$?
     assert_eq "$rc" "9" "SIGTERM mid-mutation exits 9"
     assert_contains "$out" "previous DNS restored" "signal rollback prints confirmation"
-    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns")" "10.1.1.1" "signal rollback restores prior openresolv IP"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.1.1" "signal rollback restores prior openresolv IP"
 }
 
 # 13. systemd-resolved default-interface switch reverts previous iface and records new iface.
@@ -825,7 +837,7 @@ EOF
     chmod +x "$tdir/bin/sudo"
 
     # Custom XDG_CONFIG_HOME + DNS_TEST_DOMAIN + unrelated var
-    out="$(env HOME="$tdir/home" DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
+    out="$(env HOME="$tdir/home" DNS_TEST_MODE=1 DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
         XDG_CONFIG_HOME="$tdir/custom_xdg" DNS_TEST_DOMAIN="internal.test" \
         UNRELATED_SECRET="do_not_forward" \
         MOCK_UID=1000 MOCK_LOG="$slog" \
@@ -833,7 +845,8 @@ EOF
         dns on 2>&1 || true)"
     assert_contains "$(cat "$slog")" "DNS_TEST_DOMAIN=internal.test" "sudo passes through DNS_TEST_DOMAIN"
     assert_contains "$(cat "$slog")" "XDG_CONFIG_HOME=$tdir/custom_xdg" "sudo passes through XDG_CONFIG_HOME"
-    assert_contains "$(cat "$slog")" "DNS_ROOT=$tdir/root" "sudo passes through DNS_ROOT"
+    assert_contains "$(cat "$slog")" "DNS_ROOT=$tdir/root" "sudo passes through DNS_ROOT only in explicit test mode"
+    assert_contains "$(cat "$slog")" "DNS_TEST_MODE=1" "sudo passes through DNS_TEST_MODE in test mode"
     assert_not_contains "$(cat "$slog")" "UNRELATED_SECRET" "sudo does not forward unrelated env vars"
     assert_not_contains "$(cat "$slog")" "DNS_CONFIG_DIR=" "sudo does not inject unset DNS_CONFIG_DIR"
 
@@ -845,6 +858,31 @@ EOF
         MOCK_UID=1000 dns on >/dev/null 2>&1 || true
     assert_contains "$(cat "$slog")" "DNS_CONFIG_DIR=$tdir/explicit_cfg" "sudo passes through DNS_CONFIG_DIR"
     assert_contains "$(cat "$slog")" "DNS_TEST_DOMAIN=corp.test" "sudo passes through DNS_TEST_DOMAIN with DNS_CONFIG_DIR"
+
+    # Normal mode: path overrides that aim privileged operations are NEVER
+    # forwarded. Mock sudo only logs (never execs), so no real paths are touched.
+    cat > "$tdir/bin/sudo" <<EOF
+#!/usr/bin/env bash
+printf 'sudo %s\n' "\$*" >> "$slog"
+exit 0
+EOF
+    chmod +x "$tdir/bin/sudo"
+    mkdir -p "$tdir/home/custom_xdg/dns"
+    printf 'SERVERS="10.7.7.7"\n' > "$tdir/home/custom_xdg/dns/config"
+    : > "$slog"
+    env HOME="$tdir/home" DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
+        DNS_COMPLETION_FILE="$tdir/evil-completion" \
+        XDG_CONFIG_HOME="$tdir/home/custom_xdg" DNS_TEST_DOMAIN="internal.test" \
+        UNRELATED_SECRET="do_not_forward" \
+        MOCK_UID=1000 MOCK_LOG="$slog" \
+        PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" \
+        dns on >/dev/null 2>&1 || true
+    assert_not_contains "$(cat "$slog")" "DNS_ROOT=" "normal mode never forwards DNS_ROOT to sudo"
+    assert_not_contains "$(cat "$slog")" "DNS_BIN_DIR=" "normal mode never forwards DNS_BIN_DIR to sudo"
+    assert_not_contains "$(cat "$slog")" "DNS_COMPLETION_FILE=" "normal mode never forwards DNS_COMPLETION_FILE to sudo"
+    assert_not_contains "$(cat "$slog")" "UNRELATED_SECRET" "normal mode does not forward unrelated env vars"
+    assert_contains "$(cat "$slog")" "XDG_CONFIG_HOME=$tdir/home/custom_xdg" "normal mode forwards in-Home XDG_CONFIG_HOME"
+    assert_contains "$(cat "$slog")" "$tdir/localbin/dns" "sudo re-executes the canonical executable path"
 }
 
 # 17. Regression: direct dig verification, 1-of-N success, 3s timeout, and indirect fallback note.
@@ -868,7 +906,7 @@ shift
 exec "$@"
 EOF
     chmod +x "$tdir/bin/timeout"
-    out="$(env HOME="$tdir/home" DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
+    out="$(env HOME="$tdir/home" DNS_TEST_MODE=1 DNS_ROOT="$tdir/root" DNS_BIN_DIR="$tdir/localbin" \
         DNS_CONFIG_DIR="$tdir/home/.config/dns" MOCK_LOG="$tdir/log/calls.log" \
         PATH="$tdir/bin:$tdir/localbin:$tdir/nodig_usrbin" \
         dns on 2>&1)"
@@ -978,14 +1016,14 @@ test_nm_ephemeral_and_etc_migration() {
     printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=8.8.8.8\n' > "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf"
     out="$(run_in_env "$tdir" dns on --no-verify 2>&1)"
     assert_absent "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf" "old managed /etc NM file removed on on"
-    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "new NM override written under /run"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "new NM override written under /run"
     assert_contains "$out" "Removed old managed NetworkManager drop-in" "reports migration removal"
 
     # Tool-managed old /etc file is removed on `off`
     printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=8.8.8.8\n' > "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf"
     run_in_env "$tdir" dns off >/dev/null
     assert_absent "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf" "old managed /etc NM file removed on off"
-    assert_absent "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "/run NM file removed on off"
+    assert_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "/run NM file removed on off"
 
     # Unmanaged /etc/NetworkManager/conf.d/99-dns.conf (no marker) is NEVER touched
     printf '[global-dns-domain-*]\nservers=1.2.3.4\n' > "$tdir/root/etc/NetworkManager/conf.d/99-dns.conf"
@@ -1041,9 +1079,9 @@ test_profiles_drift_version_completion() {
 
     # --version / -V match release tag
     out="$(run_in_env "$tdir" dns --version 2>&1)"
-    assert_eq "$out" "dns v1.0.1" "dns --version outputs v1.0.1"
+    assert_eq "$out" "dns v1.0.2" "dns --version outputs v1.0.2"
     out="$(run_in_env "$tdir" dns -V 2>&1)"
-    assert_eq "$out" "dns v1.0.1" "dns -V outputs v1.0.1"
+    assert_eq "$out" "dns v1.0.2" "dns -V outputs v1.0.2"
 
     # Existing SERVERS config migrates cleanly with zero data loss
     mkdir -p "$tdir/home/.config/dns"
@@ -1083,7 +1121,7 @@ test_profiles_drift_version_completion() {
     # Activate named profile
     out="$(run_in_env "$tdir" dns on work --no-verify 2>&1)"
     assert_contains "$out" "profile: work" "dns on work activates named profile"
-    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns")" "1.1.1.1" "work profile applied 1.1.1.1"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns-personal")" "1.1.1.1" "work profile applied 1.1.1.1"
 
     # Missing profile rejected cleanly
     rc=0; run_in_env "$tdir" dns on missing_prof >/dev/null 2>&1 || rc=$?
@@ -1092,7 +1130,7 @@ test_profiles_drift_version_completion() {
     # Drift detection: matching set (even reordered) -> NO warning
     printf 'nameserver 1.0.0.1\nnameserver 1.1.1.1\n' > "$tdir/root/etc/resolv.conf"
     out="$(run_in_env "$tdir" dns status --fast 2>&1)"
-    assert_not_contains "$out" "drift" "no false drift warning when servers match in different order"
+    assert_not_contains "$out" "DNS drift detected" "no false drift warning when servers match in different order"
 
     # Drift detection: external change -> WARN showing expected and actual (read-only)
     printf 'nameserver 192.168.1.99\n' > "$tdir/root/etc/resolv.conf"
@@ -1166,14 +1204,14 @@ test_single_active_override_on_set_and_on() {
     printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.2.0.1\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
     run_in_env "$tdir" dns set --no-verify 10.3.0.1 >/dev/null
     assert_absent "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "dns set clears stale override from other manager"
-    assert_exists "$tdir/root/run/resolvconf/interfaces/dns" "dns set leaves only openresolv override active"
+    assert_exists "$tdir/root/run/resolvconf/interfaces/dns-personal" "dns set leaves only openresolv override active"
     run_in_env "$tdir" dns off >/dev/null
 
     # Seed stale systemd-resolved override while openresolv is top detected manager
     printf 'INTERFACE=eth0\nSERVERS=10.4.0.1\nPREV_CAPTURED=1\nPREV_DNS=192.168.1.1\nPREV_DOMAINS=local\nPREV_DEFAULT_ROUTE=no\n' > "$tdir/root/run/dns.resolved.state"
     out="$(run_in_env "$tdir" dns on --no-verify 2>&1)"
     assert_absent "$tdir/root/run/dns.resolved.state" "dns on clears stale override from other manager"
-    assert_exists "$tdir/root/run/resolvconf/interfaces/dns" "dns on leaves only openresolv override active"
+    assert_exists "$tdir/root/run/resolvconf/interfaces/dns-personal" "dns on leaves only openresolv override active"
 }
 
 # 24. Regression: systemd-resolved status reads LIVE link servers (not saved values) and warns on drift / unreadable.
@@ -1232,7 +1270,7 @@ test_transactional_manager_switch() {
     run_in_env "$tdir" dns set 10.30.0.1 >/dev/null 2>&1 || true
     # Re-seed NM override and force openresolv apply to fail
     printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.1\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
-    rm -f "$tdir/root/run/resolvconf/interfaces/dns"
+    rm -f "$tdir/root/run/resolvconf/interfaces/dns" "$tdir/root/run/resolvconf/interfaces/dns-personal"
     cat > "$tdir/bin/resolvconf" <<'EOF'
 #!/usr/bin/env bash
 # openresolv mock
@@ -1243,18 +1281,18 @@ EOF
     chmod +x "$tdir/bin/resolvconf"
     rc=0; out="$(run_in_env "$tdir" dns on --no-verify 2>&1)" || rc=$?
     assert_eq "$rc" "7" "switch apply failure exits 7"
-    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch apply failure restores NM drop-in"
-    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.1" "switch apply failure restores original NM IP"
-    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch apply failure leaves no openresolv override"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "switch apply failure restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "10.20.0.1" "switch apply failure restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns-personal" "switch apply failure leaves no openresolv override"
 
     # B. Lookup failure during switch from NetworkManager -> openresolv restores NM override
     tdir="$(setup_env tx_lookup all)"
     printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=10.20.0.2\n' > "$tdir/root/run/NetworkManager/conf.d/99-dns.conf"
     rc=0; out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.30.0.2 2>&1)" || rc=$?
     assert_eq "$rc" "8" "switch lookup failure exits 8"
-    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch lookup failure restores NM drop-in"
-    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.2" "switch lookup failure restores original NM IP"
-    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch lookup failure removes openresolv override"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "switch lookup failure restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "10.20.0.2" "switch lookup failure restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns-personal" "switch lookup failure removes openresolv override"
 
     # C. Config write failure during active switch from NetworkManager -> openresolv restores NM override
     tdir="$(setup_env tx_cfg all)"
@@ -1264,9 +1302,9 @@ EOF
     ln -sf "$tdir/victim" "$tdir/home/.config/dns/config"
     rc=0; out="$(run_in_env "$tdir" dns set --no-verify 10.30.0.3 2>&1)" || rc=$?
     assert_eq "$rc" "10" "switch config write failure exits 10"
-    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch config write failure restores NM drop-in"
-    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.3" "switch config write failure restores original NM IP"
-    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch config write failure removes openresolv override"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "switch config write failure restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "10.20.0.3" "switch config write failure restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns-personal" "switch config write failure removes openresolv override"
 
     # D. Signal interruption (SIGTERM) during switch from NetworkManager -> openresolv restores NM override
     tdir="$(setup_env tx_sig all)"
@@ -1279,9 +1317,9 @@ EOF
     chmod +x "$tdir/bin/sleep"
     rc=0; out="$(run_in_env "$tdir" MOCK_LOOKUP_FAIL=1 dns set 10.30.0.4 2>&1)" || rc=$?
     assert_eq "$rc" "9" "switch SIGTERM exits 9"
-    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dns.conf" "switch SIGTERM restores NM drop-in"
-    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dns.conf")" "10.20.0.4" "switch SIGTERM restores original NM IP"
-    assert_absent "$tdir/root/run/resolvconf/interfaces/dns" "switch SIGTERM removes openresolv override"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "switch SIGTERM restores NM drop-in"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "10.20.0.4" "switch SIGTERM restores original NM IP"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns-personal" "switch SIGTERM removes openresolv override"
 
     # E. Failed restore during switch reports honestly and prints manual recovery command
     tdir="$(setup_env tx_rb_fail all)"
@@ -1300,6 +1338,634 @@ EOF
     assert_not_contains "$out" "rolled back" "failed switch restore does not falsely claim rolled back"
     assert_contains "$out" "nmcli general reload conf" "failed switch restore prints manual recovery command"
 }
+
+# 27. P1 hardening: installer strictness/transaction/manifest, HTTPS-only
+# downloads, unknown prior state, journal recovery, unmanaged refusal,
+# config locking, honest status, root env-override rejection.
+test_p1_hardening() {
+    local tdir out rc=0
+
+    # Installer rejects unknown args and --help/--dry-run change nothing
+    tdir="$(setup_env p1_installer)"
+    rm -f "$tdir/localbin/dns"
+    rc=0; out="$(run_in_env "$tdir" bash "$INSTALL_SH" --bogus 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "installer rejects unknown argument"
+    assert_absent "$tdir/localbin/dns" "installer unknown argument installs nothing"
+    out="$(run_in_env "$tdir" bash "$INSTALL_SH" --help 2>&1)"
+    assert_contains "$out" "Usage: install" "installer --help prints usage"
+    assert_absent "$tdir/localbin/dns" "installer --help installs nothing"
+    out="$(run_in_env "$tdir" bash "$INSTALL_SH" --dry-run 2>&1)"
+    assert_contains "$out" "[DRY-RUN] Would install" "installer --dry-run prints plan"
+    assert_absent "$tdir/localbin/dns" "installer --dry-run installs nothing"
+
+    # Foreign existing dns is never silently overwritten
+    printf '#!/usr/bin/env bash\necho foreign\n' > "$tdir/localbin/dns"
+    chmod +x "$tdir/localbin/dns"
+    rc=0; out="$(run_in_env "$tdir" bash "$INSTALL_SH" 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "installer refuses foreign existing dns"
+    assert_contains "$(cat "$tdir/localbin/dns")" "foreign" "foreign dns left untouched"
+
+    # Downgrade of a newer managed dns is refused without --force
+    printf '#!/usr/bin/env bash\n# dns - minimal test double\nDNS_VERSION="v9.9.9"\n' > "$tdir/localbin/dns"
+    chmod +x "$tdir/localbin/dns"
+    rc=0; out="$(run_in_env "$tdir" bash "$INSTALL_SH" 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "installer refuses downgrade without --force"
+    assert_contains "$(cat "$tdir/localbin/dns")" "v9.9.9" "newer dns left untouched on refused downgrade"
+
+    # Custom install locations are remembered via manifest for plain uninstall
+    tdir="$(setup_env p1_manifest)"
+    rm -f "$tdir/localbin/dns"
+    out="$(run_in_env "$tdir" env DNS_BIN_DIR="$tdir/custombin" DNS_COMPLETION_FILE="$tdir/customcomp/dns" bash "$INSTALL_SH" 2>&1)"
+    assert_exists "$tdir/custombin/dns" "custom-bin install creates binary"
+    assert_exists "$tdir/customcomp/dns" "custom completion install creates completion"
+    assert_contains "$(cat "$tdir/home/.local/share/dns/install-manifest")" "BIN_FILE=$tdir/custombin/dns" "manifest records custom binary"
+    out="$(run_in_env "$tdir" "$tdir/custombin/dns" uninstall 2>&1)"
+    assert_absent "$tdir/custombin/dns" "plain uninstall removes custom binary via manifest"
+    assert_absent "$tdir/customcomp/dns" "plain uninstall removes custom completion via manifest"
+    assert_absent "$tdir/home/.local/share/dns/install-manifest" "plain uninstall removes manifest"
+
+    # Non-HTTPS base URL is refused before any download
+    tdir="$(setup_env p1_https)"
+    cat > "$tdir/bin/uname" <<'EOF'
+#!/usr/bin/env bash
+echo Linux
+EOF
+    chmod +x "$tdir/bin/uname"
+    rc=0; out="$(run_in_env "$tdir" DNS_BASE_URL="http://mirror.example/dnsctl" bash -s < "$INSTALL_ROOT" 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "remote install refuses non-HTTPS base URL"
+    assert_contains "$out" "non-HTTPS" "remote install explains HTTPS refusal"
+
+    # Unknown prior state (managed NM drop-in with no servers) aborts pre-mutation
+    tdir="$(setup_env p1_unknown all)"
+    run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=\n' > "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf"
+    rc=0; out="$(run_in_env "$tdir" dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "10" "unknown prior state aborts with exit 10"
+    assert_contains "$out" "unknown/unparseable" "unknown prior state is reported honestly"
+    assert_exists "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf" "unknown prior override is not destroyed"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns-personal" "unknown prior state prevents new override"
+    rm -f "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf"
+
+    # Journal blocks new mutations and `dns recover` restores prior state
+    printf 'nameserver 10.1.1.1\n' > "$tdir/root/run/resolvconf/interfaces/dns-personal"
+    mkdir -p "$tdir/root/run/dnsctl"
+    printf 'MANAGED_BY=dnsctl\nSTATE=applying\nBACKEND=openresolv\nTARGET_SERVERS=10.1.1.1\nPREV_ACTIVE=0\nPREV_SERVERS=\n' > "$tdir/root/run/dnsctl/dns.journal"
+    rc=0; out="$(run_in_env "$tdir" dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "10" "journal blocks new mutation with exit 10"
+    assert_contains "$out" "dns recover" "journal refusal points at dns recover"
+    out="$(run_in_env "$tdir" dns recover 2>&1)"
+    assert_contains "$out" "Recovery complete" "dns recover restores prior state"
+    assert_absent "$tdir/root/run/resolvconf/interfaces/dns-personal" "dns recover removes interrupted override"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "dns recover clears journal"
+    out="$(run_in_env "$tdir" dns recover 2>&1)"
+    assert_contains "$out" "nothing to recover" "dns recover is idempotent without journal"
+
+    # Unmanaged NM drop-in at the new name is refused and untouched
+    tdir="$(setup_env p1_unmanaged_nm NetworkManager)"
+    run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
+    printf '[global-dns-domain-*]\nservers=6.6.6.6\n' > "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf"
+    rc=0; out="$(run_in_env "$tdir" dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "7" "unmanaged NM drop-in refusal exits 7"
+    assert_contains "$(cat "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "6.6.6.6" "unmanaged NM drop-in left untouched"
+
+    # Config-only mutation respects the config lock
+    tdir="$(setup_env p1_cfg_lock openresolv)"
+    run_in_env "$tdir" dns set work 1.1.1.1 >/dev/null
+    (
+        flock -x 9
+        sleep 1
+    ) 9<"$tdir/home/.config/dns" &
+    local holder=$!
+    sleep 0.1
+    rc=0; out="$(run_in_env "$tdir" dns profiles rm work 2>&1)" || rc=$?
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    assert_eq "$rc" "6" "profile removal exits 6 when config is locked"
+    assert_contains "$(cat "$tdir/home/.config/dns/config")" "PROFILE_work" "locked profile removal changes nothing"
+
+    # Status never substitutes expected servers for unreadable live servers
+    tdir="$(setup_env p1_status_honest openresolv)"
+    printf 'nameserver 10.1.1.1\n' > "$tdir/root/run/resolvconf/interfaces/dns-personal"
+    printf '# no nameservers here\n' > "$tdir/root/etc/resolv.conf"
+    out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+    assert_contains "$out" "Could not read live DNS servers" "status warns when live servers unreadable"
+    assert_not_contains "$out" "Servers    : 10.1.1.1" "status does not substitute expected as live"
+
+    # As root outside test mode, out-of-Home config override is ignored
+    tdir="$(setup_env p1_root_env openresolv)"
+    mkdir -p "$tdir/home/.config/dns"
+    printf 'SERVERS="10.2.2.2"\n' > "$tdir/home/.config/dns/config"
+    out="$(env HOME="$tdir/home" DNS_CONFIG_DIR="/tmp/evil-dns-config" MOCK_UID=0 \
+        PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" dns status --fast 2>&1)"
+    assert_contains "$out" "Config     : $tdir/home/.config/dns/config" "root ignores out-of-Home DNS_CONFIG_DIR"
+}
+
+# Regression tests for the six post-P1 review findings. Each destructive case
+# uses a sentinel inside the mock sandbox only.
+test_review_fixes() {
+    local tdir out rc=0
+
+    # 1. Symlinked config/system lock files must never be followed/truncated.
+    tdir="$(setup_env review_lock_symlink openresolv)"
+    mkdir -p "$tdir/home/.config/dns"
+    printf 'SENTINEL-CONFIG-LOCK\n' > "$tdir/sentinel-config-lock"
+    chmod 640 "$tdir/sentinel-config-lock"
+    ln -s "$tdir/sentinel-config-lock" "$tdir/home/.config/dns/.lock"
+    out="$(run_in_env "$tdir" dns set work 1.1.1.1 2>&1)"
+    assert_eq "$(cat "$tdir/sentinel-config-lock")" "SENTINEL-CONFIG-LOCK" "symlinked config .lock target is not truncated"
+    assert_eq "$(stat -c %a "$tdir/sentinel-config-lock")" "640" "symlinked config .lock target mode is unchanged"
+    printf 'SENTINEL-SYSTEM-LOCK\n' > "$tdir/sentinel-system-lock"
+    chmod 640 "$tdir/sentinel-system-lock"
+    ln -s "$tdir/sentinel-system-lock" "$tdir/root/run/dns.lock"
+    out="$(run_in_env "$tdir" dns off 2>&1)"
+    assert_eq "$(cat "$tdir/sentinel-system-lock")" "SENTINEL-SYSTEM-LOCK" "symlinked system lock target is not truncated"
+    assert_eq "$(stat -c %a "$tdir/sentinel-system-lock")" "640" "symlinked system lock target mode is unchanged"
+
+    # 2a. Manifest path escaping Home via .. must not be deleted by uninstall.
+    tdir="$(setup_env review_manifest_dotdot openresolv)"
+    mkdir -p "$tdir/home/.local/share/dns" "$tdir/home/.config/dns"
+    printf '# dns - sentinel outside home\n' > "$tdir/outside-bin"
+    printf 'MANAGED_BY=dnsctl\nBIN_FILE=%s/home/../outside-bin\nCOMPLETION_FILE=%s/home/.local/share/dns/completion\nCONFIG_DIR=%s/home/.config/dns\nCONFIG_FILE=%s/home/.config/dns/config\n' \
+        "$tdir" "$tdir" "$tdir" "$tdir" > "$tdir/home/.local/share/dns/install-manifest"
+    out="$(run_in_env "$tdir" dns uninstall 2>&1)"
+    assert_exists "$tdir/outside-bin" "manifest .. path outside Home survives uninstall"
+    assert_contains "$(cat "$tdir/outside-bin")" "sentinel outside home" "manifest .. sentinel content unchanged"
+
+    # 2b. Manifest path escaping Home via a symlinked component must not be deleted.
+    tdir="$(setup_env review_manifest_symlink openresolv)"
+    mkdir -p "$tdir/home/.local/share/dns" "$tdir/home/.config/dns" "$tdir/outside-dir"
+    printf '# dns - sentinel behind symlink\n' > "$tdir/outside-dir/sentinel-bin"
+    ln -s "$tdir/outside-dir" "$tdir/home/linkdir"
+    printf 'MANAGED_BY=dnsctl\nBIN_FILE=%s/home/linkdir/sentinel-bin\nCOMPLETION_FILE=%s/home/.local/share/dns/completion\nCONFIG_DIR=%s/home/.config/dns\nCONFIG_FILE=%s/home/.config/dns/config\n' \
+        "$tdir" "$tdir" "$tdir" "$tdir" > "$tdir/home/.local/share/dns/install-manifest"
+    out="$(run_in_env "$tdir" dns uninstall 2>&1)"
+    assert_exists "$tdir/outside-dir/sentinel-bin" "manifest symlink-escape path survives uninstall"
+
+    # 2c. DNS_CONFIG_DIR escaping Home via .. is ignored for root outside test mode.
+    tdir="$(setup_env review_config_dotdot openresolv)"
+    mkdir -p "$tdir/home/.config/dns" "$tdir/evil"
+    printf 'SERVERS="10.2.2.2"\n' > "$tdir/home/.config/dns/config"
+    printf 'SERVERS="6.6.6.6"\n' > "$tdir/evil/config"
+    out="$(env HOME="$tdir/home" DNS_CONFIG_DIR="$tdir/home/../evil" MOCK_UID=0 \
+        PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" dns status --fast 2>&1)"
+    assert_contains "$out" "Config     : $tdir/home/.config/dns/config" "root ignores DNS_CONFIG_DIR escaping Home via .."
+    out="$(env HOME="$tdir/home" XDG_CONFIG_HOME="$tdir/home/../evilxdg" MOCK_UID=0 \
+        PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" dns status --fast 2>&1)"
+    assert_contains "$out" "Config     : $tdir/home/.config/dns/config" "root ignores XDG_CONFIG_HOME escaping Home via .."
+
+    # 3. SHA256SUMS with only the dns entry: values must not shift.
+    tdir="$(setup_env review_checksums)"
+    cat > "$tdir/bin/uname" <<'EOF'
+#!/usr/bin/env bash
+echo Linux
+EOF
+    cat > "$tdir/bin/curl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+url=""; out=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -o) out="\$2"; shift 2 ;;
+        --proto|--proto-redir|--connect-timeout|--max-time|--max-filesize) shift 2 ;;
+        -*) shift ;;
+        *) url="\$1"; shift ;;
+    esac
+done
+case "\$url" in
+    */SHA256SUMS) cp "$tdir/sums" "\$out" ;;
+    */linux/install.sh) cp "$INSTALL_SH" "\$out" ;;
+    */linux/bin/dns) cp "$DNS_BIN" "\$out" ;;
+    *) exit 22 ;;
+esac
+EOF
+    chmod +x "$tdir/bin/uname" "$tdir/bin/curl"
+    # Uninstall: wrong dns hash must be checked against dns (not shifted away).
+    printf '%s  linux/bin/dns\n' "0000000000000000000000000000000000000000000000000000000000000000" > "$tdir/sums"
+    rc=0; out="$(run_in_env "$tdir" bash -s -- --dry-run < "$UNINSTALL_ROOT" 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "uninstall refuses dns checksum mismatch from dns-only SHA256SUMS"
+    assert_contains "$out" "Checksum mismatch" "uninstall reports checksum mismatch instead of silently skipping"
+    # Install: missing installer entry must fail closed, naming the missing entry.
+    printf '%s  linux/bin/dns\n' "$(sha256sum "$DNS_BIN" | awk '{print $1}')" > "$tdir/sums"
+    rc=0; out="$(run_in_env "$tdir" bash -s < "$INSTALL_ROOT" 2>&1)" || rc=$?
+    assert_eq "$rc" "1" "install fails when SHA256SUMS lacks installer entry"
+    assert_contains "$out" "missing an entry for linux/install.sh" "install names the missing SHA256SUMS entry"
+
+    # 4. Signal mid-off: journaled, honest, and prior override restored.
+    tdir="$(setup_env review_off_signal openresolv)"
+    run_in_env "$tdir" dns set 10.1.1.1 >/dev/null
+    run_in_env "$tdir" dns on --no-verify >/dev/null
+    cat > "$tdir/bin/resolvconf" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+IFACE_DIR="${DNS_ROOT}/run/resolvconf/interfaces"
+mkdir -p "$IFACE_DIR"
+case "${1:-}" in
+    -l) [ -f "$IFACE_DIR/$2" ] && cat "$IFACE_DIR/$2"; exit 0 ;;
+esac
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -a) cat > "$IFACE_DIR/$2"; exit 0 ;;
+        -d)
+            rm -f "$IFACE_DIR/$2"
+            if [ ! -f "${DNS_ROOT}/signalled" ]; then
+                touch "${DNS_ROOT}/signalled"
+                kill -TERM "$PPID" 2>/dev/null || true
+            fi
+            exit 0 ;;
+        *) shift ;;
+    esac
+done
+EOF
+    chmod +x "$tdir/bin/resolvconf"
+    rc=0; out="$(run_in_env "$tdir" dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "SIGTERM mid-off exits 9"
+    assert_not_contains "$out" "nothing changed" "SIGTERM mid-off does not claim nothing changed"
+    assert_contains "$out" "previous DNS restored" "SIGTERM mid-off restores prior DNS"
+    assert_contains "$(cat "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.1.1" "SIGTERM mid-off leaves prior override in place"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "SIGTERM mid-off clears journal after rollback"
+
+    # 5. Journal wording must not claim reboot/power-loss survival.
+    local docs_text
+    docs_text="$(cat "$ROOT_REPO_DIR/README.md" "$ROOT_REPO_DIR/README.fa.md" "$ROOT_REPO_DIR/docs/linux.md" "$ROOT_REPO_DIR/docs/linux.fa.md" "$DNS_BIN")"
+    assert_not_contains "$docs_text" "power loss" "docs/code do not claim journal survives power loss"
+    assert_not_contains "$docs_text" "After a crash" "README does not claim recovery after a crash without qualification"
+    assert_contains "$docs_text" "does not survive a reboot" "docs state journal does not survive a reboot"
+
+    # 6. Single log_ok for old /etc drop-in removal (both branches log via it).
+    assert_eq "$(grep -c 'log_ok "Removed old managed NetworkManager drop-in' "$DNS_BIN")" "1" "old drop-in removal has a single log_ok"
+}
+
+# --- Helpers for the third review round -------------------------------------
+content_or_absent() {
+    if [ -f "$1" ]; then cat "$1"; else printf 'ABSENT'; fi
+}
+
+seed_openresolv_override() {
+    printf 'nameserver %s\n' "$2" > "$1/root/run/resolvconf/interfaces/dns-personal"
+}
+
+seed_nm_override() {
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=%s\n' "$2" \
+        > "$1/root/run/NetworkManager/conf.d/99-dnsctl.conf"
+}
+
+seed_resolved_override() {
+    printf 'MANAGED_BY=dnsctl\nINTERFACE=eth0\nSERVERS=%s\nPREV_CAPTURED=1\nPREV_DNS=192.168.1.1\nPREV_DOMAINS=corp.local\nPREV_DEFAULT_ROUTE=no\n' "$2" \
+        > "$1/root/run/dns.resolved.state"
+}
+
+# Mocks that deliver SIGTERM to the dns process during a chosen removal:
+# MOCK_TERM_ON_RC_DELETE=<iface>, MOCK_TERM_ON_NM_RELOAD=1,
+# MOCK_TERM_ON_RESOLVED_REVERT=1. The removal itself completes first, which
+# is the hardest interleaving: state changed, bookkeeping not yet recorded.
+install_signal_mocks() {
+    local tdir="$1"
+    cat > "$tdir/bin/resolvconf" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+IFACE_DIR="${DNS_ROOT}/run/resolvconf/interfaces"
+mkdir -p "$IFACE_DIR"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -a) cat > "$IFACE_DIR/$2"; exit 0 ;;
+        -d)
+            rm -f "$IFACE_DIR/$2"
+            if [ "${MOCK_TERM_ON_RC_DELETE:-}" = "$2" ] && [ ! -f "${DNS_ROOT}/signalled-rc" ]; then
+                touch "${DNS_ROOT}/signalled-rc"
+                kill -TERM "$PPID" 2>/dev/null || true
+            fi
+            exit 0 ;;
+        -l) [ -f "$IFACE_DIR/$2" ] && cat "$IFACE_DIR/$2"; exit 0 ;;
+        *) shift ;;
+    esac
+done
+EOF
+    cat > "$tdir/bin/nmcli" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "-t" ] && [ "${2:-}" = "-f" ] && [ "${3:-}" = "RUNNING" ]; then
+    echo running; exit 0
+fi
+if [ "${1:-}" = "general" ] && [ "${2:-}" = "reload" ]; then
+    if [ "${MOCK_TERM_ON_NM_RELOAD:-0}" = "1" ] && [ ! -f "${DNS_ROOT}/signalled-nm" ]; then
+        touch "${DNS_ROOT}/signalled-nm"
+        kill -TERM "$PPID" 2>/dev/null || true
+    fi
+    exit 0
+fi
+exit 0
+EOF
+    cat > "$tdir/bin/resolvectl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+    status) exit 0 ;;
+    dns)
+        if [ $# -eq 2 ]; then
+            printf 'Link 2 (%s): 192.168.1.1\n' "$2"
+        elif [ $# -gt 2 ]; then
+            shift; iface="$1"; shift
+            { for s in "$@"; do printf 'nameserver %s\n' "$s"; done; } > "${DNS_ROOT}/etc/resolv.conf"
+        fi ;;
+    domain)
+        [ $# -eq 2 ] && printf 'Link 2 (%s): corp.local\n' "$2" ;;
+    default-route)
+        [ $# -eq 2 ] && printf 'Link 2 (%s): no\n' "$2" ;;
+    revert)
+        printf 'nameserver 192.168.1.1\n' > "${DNS_ROOT}/etc/resolv.conf"
+        if [ "${MOCK_TERM_ON_RESOLVED_REVERT:-0}" = "1" ] && [ ! -f "${DNS_ROOT}/signalled-resolved" ]; then
+            touch "${DNS_ROOT}/signalled-resolved"
+            kill -TERM "$PPID" 2>/dev/null || true
+        fi ;;
+    query) exit 0 ;;
+esac
+exit 0
+EOF
+    chmod +x "$tdir/bin/resolvconf" "$tdir/bin/nmcli" "$tdir/bin/resolvectl"
+}
+
+# Regression tests for the third review round: signal during override
+# removal, dns off as escape hatch for corrupt overrides, dedicated lock
+# directory, and the literal-newline printf.
+test_review_round3() {
+    local tdir out rc=0
+
+    # 1a. dns off, ONE override, TERM during its removal (each manager).
+    tdir="$(setup_env r3_off_one_rc all)"
+    install_signal_mocks "$tdir"
+    seed_openresolv_override "$tdir" "10.1.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_RC_DELETE=dns-personal dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "off one-override TERM during openresolv removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.0.1" "off one-override TERM restores openresolv servers"
+    assert_contains "$out" "previous DNS restored" "off one-override TERM honestly reports restoration"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "off one-override TERM clears journal after verified rollback"
+
+    tdir="$(setup_env r3_off_one_nm all)"
+    install_signal_mocks "$tdir"
+    seed_nm_override "$tdir" "10.2.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_NM_RELOAD=1 dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "off one-override TERM during NM removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "off one-override TERM restores NM servers"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "off one-override NM TERM clears journal after verified rollback"
+
+    tdir="$(setup_env r3_off_one_resolved all)"
+    install_signal_mocks "$tdir"
+    seed_resolved_override "$tdir" "10.3.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_RESOLVED_REVERT=1 dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "off one-override TERM during resolved removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/dns.resolved.state")" "SERVERS=10.3.0.1" "off one-override TERM restores resolved servers"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "off one-override resolved TERM clears journal after verified rollback"
+
+    # 1b. dns off, TWO overrides, TERM during EACH removal.
+    tdir="$(setup_env r3_off_two_first all)"
+    install_signal_mocks "$tdir"
+    seed_openresolv_override "$tdir" "10.1.0.1"
+    seed_nm_override "$tdir" "10.2.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_RC_DELETE=dns-personal dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "off two-override TERM during first removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.0.1" "off two-override TERM first removal restores openresolv servers"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "off two-override TERM first removal keeps NM servers"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "off two-override TERM first removal clears journal"
+
+    tdir="$(setup_env r3_off_two_second all)"
+    install_signal_mocks "$tdir"
+    seed_openresolv_override "$tdir" "10.1.0.1"
+    seed_nm_override "$tdir" "10.2.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_NM_RELOAD=1 dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "off two-override TERM during second removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.0.1" "off two-override TERM second removal restores openresolv servers"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "off two-override TERM second removal restores NM servers (not openresolv's)"
+    assert_contains "$out" "previous DNS restored" "off two-override TERM second removal honestly reports restoration"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "off two-override TERM second removal clears journal only after verified rollback"
+
+    tdir="$(setup_env r3_off_two_resolved all)"
+    install_signal_mocks "$tdir"
+    seed_nm_override "$tdir" "10.2.0.1"
+    seed_resolved_override "$tdir" "10.3.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_RESOLVED_REVERT=1 dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "off NM+resolved TERM during resolved removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "off NM+resolved TERM restores NM servers"
+    assert_contains "$(content_or_absent "$tdir/root/run/dns.resolved.state")" "SERVERS=10.3.0.1" "off NM+resolved TERM restores resolved servers (not NM's)"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "off NM+resolved TERM clears journal after verified rollback"
+
+    # 1c. dns on manager switch, TERM during EACH other-manager removal.
+    tdir="$(setup_env r3_switch_nm all)"
+    install_signal_mocks "$tdir"
+    run_in_env "$tdir" dns set 10.9.0.1 >/dev/null
+    seed_nm_override "$tdir" "10.2.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_NM_RELOAD=1 dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "switch TERM during NM removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "switch TERM during NM removal restores NM override"
+    assert_eq "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "ABSENT" "switch TERM during NM removal leaves no openresolv override"
+    assert_contains "$out" "previous DNS restored" "switch TERM during NM removal honestly reports restoration"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "switch TERM during NM removal clears journal after verified rollback"
+
+    tdir="$(setup_env r3_switch_two_nm all)"
+    install_signal_mocks "$tdir"
+    run_in_env "$tdir" dns set 10.9.0.1 >/dev/null
+    seed_nm_override "$tdir" "10.2.0.1"
+    seed_resolved_override "$tdir" "10.3.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_NM_RELOAD=1 dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "switch NM+resolved TERM during NM removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "switch NM+resolved TERM at NM restores NM servers"
+    assert_contains "$(content_or_absent "$tdir/root/run/dns.resolved.state")" "SERVERS=10.3.0.1" "switch NM+resolved TERM at NM keeps resolved servers"
+    assert_eq "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "ABSENT" "switch NM+resolved TERM at NM leaves no openresolv override"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "switch NM+resolved TERM at NM clears journal after verified rollback"
+
+    tdir="$(setup_env r3_switch_two_resolved all)"
+    install_signal_mocks "$tdir"
+    run_in_env "$tdir" dns set 10.9.0.1 >/dev/null
+    seed_nm_override "$tdir" "10.2.0.1"
+    seed_resolved_override "$tdir" "10.3.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_RESOLVED_REVERT=1 dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "switch NM+resolved TERM during resolved removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "switch NM+resolved TERM at resolved restores NM servers"
+    assert_contains "$(content_or_absent "$tdir/root/run/dns.resolved.state")" "SERVERS=10.3.0.1" "switch NM+resolved TERM at resolved restores resolved servers"
+    assert_eq "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "ABSENT" "switch NM+resolved TERM at resolved leaves no openresolv override"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "switch NM+resolved TERM at resolved clears journal after verified rollback"
+
+    tdir="$(setup_env r3_switch_target_active all)"
+    install_signal_mocks "$tdir"
+    run_in_env "$tdir" dns set 10.9.0.1 >/dev/null
+    seed_openresolv_override "$tdir" "10.1.0.1"
+    seed_nm_override "$tdir" "10.2.0.1"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_NM_RELOAD=1 dns on --no-verify 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "switch target-active TERM during NM removal exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.0.1" "switch target-active TERM keeps prior openresolv servers"
+    assert_contains "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "servers=10.2.0.1" "switch target-active TERM restores NM servers (not openresolv's)"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "switch target-active TERM clears journal after verified rollback"
+
+    # 2a. dns off removes a corrupt/unparseable managed override (escape hatch).
+    tdir="$(setup_env r3_off_corrupt_nm all)"
+    seed_nm_override "$tdir" "garbage"
+    rc=0; out="$(run_in_env "$tdir" dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "0" "off removes corrupt NM override instead of exiting 10"
+    assert_contains "$out" "cannot be restored" "off warns corrupt NM override cannot be restored on rollback"
+    assert_eq "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "ABSENT" "off corrupt NM override is gone"
+
+    tdir="$(setup_env r3_off_corrupt_rc all)"
+    seed_openresolv_override "$tdir" "garbage"
+    rc=0; out="$(run_in_env "$tdir" dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "0" "off removes corrupt openresolv override instead of exiting 10"
+    assert_contains "$out" "cannot be restored" "off warns corrupt openresolv override cannot be restored on rollback"
+    assert_eq "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "ABSENT" "off corrupt openresolv override is gone"
+
+    # 2b. Interrupted off with an unrestorable entry: restorable managers are
+    # restored, the unrestorable one is honestly reported as lost.
+    tdir="$(setup_env r3_off_corrupt_signal all)"
+    install_signal_mocks "$tdir"
+    seed_openresolv_override "$tdir" "10.1.0.1"
+    seed_nm_override "$tdir" "garbage"
+    rc=0; out="$(run_in_env "$tdir" MOCK_TERM_ON_NM_RELOAD=1 dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "9" "interrupted off with corrupt override exits 9"
+    assert_contains "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.0.1" "interrupted off restores the restorable openresolv override"
+    assert_eq "$(content_or_absent "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf")" "ABSENT" "interrupted off corrupt NM override stays removed"
+    assert_contains "$out" "could not be restored" "interrupted off honestly reports unrestorable entry"
+    assert_not_contains "$out" "previous DNS restored" "interrupted off does not claim full restoration"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "interrupted off clears journal once unrestorable loss is reported"
+
+    # 2c. recover with an unrestorable journal entry reports it honestly.
+    tdir="$(setup_env r3_recover_unrestorable all)"
+    mkdir -p "$tdir/root/run/dnsctl"
+    printf 'MANAGED_BY=dnsctl\nSTATE=off\nBACKEND=openresolv\nTARGET_SERVERS=\nPREV_ACTIVE=1\nPREV_SERVERS=10.1.0.1\nSNAPSHOT_MGRS=openresolv NetworkManager\nPREV_MGR_openresolv=10.1.0.1\nPREV_MGR_NetworkManager=garbage\nUNRESTORABLE=NetworkManager\nSWITCH_REMOVED=openresolv NetworkManager\n' \
+        > "$tdir/root/run/dnsctl/dns.journal"
+    rc=0; out="$(run_in_env "$tdir" dns recover 2>&1)" || rc=$?
+    assert_eq "$rc" "7" "recover with unrestorable entry exits 7 (partial)"
+    assert_contains "$(content_or_absent "$tdir/root/run/resolvconf/interfaces/dns-personal")" "10.1.0.1" "recover restores restorable manager from journal"
+    assert_contains "$out" "could not be restored" "recover honestly reports unrestorable entry"
+    assert_not_contains "$out" "Recovery complete: previous DNS restored" "recover does not claim full restoration with unrestorable entry"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "recover clears journal after reporting unrestorable loss"
+
+    # 3a. Dedicated lock directory is created mode 0700.
+    tdir="$(setup_env r3_lock_dir all)"
+    out="$(run_in_env "$tdir" dns off 2>&1)"
+    assert_exists "$tdir/root/run/dnsctl" "dedicated runtime lock directory is created"
+    assert_eq "$(stat -c %a "$tdir/root/run/dnsctl" 2>/dev/null || echo missing)" "700" "dedicated lock directory has mode 0700"
+
+    # 3b. Pre-planted symlink at the lock directory path is refused.
+    tdir="$(setup_env r3_lock_symlink all)"
+    mkdir -p "$tdir/sentinel-dir"
+    printf 'SENTINEL\n' > "$tdir/sentinel-dir/keep"
+    ln -s "$tdir/sentinel-dir" "$tdir/root/run/dnsctl"
+    rc=0; out="$(run_in_env "$tdir" dns off 2>&1)" || rc=$?
+    assert_eq "$rc" "10" "symlinked lock directory is refused with exit 10"
+    assert_contains "$out" "symlink" "symlinked lock directory refusal is explained"
+    assert_eq "$(cat "$tdir/sentinel-dir/keep")" "SENTINEL" "symlinked lock directory target is untouched"
+    if [ -L "$tdir/root/run/dnsctl" ]; then pass_msg "symlinked lock directory is left as a symlink"; else fail_msg "symlinked lock directory is left as a symlink"; fi
+
+    # 3c. Pre-existing lock directory with loose mode is tightened to 0700.
+    tdir="$(setup_env r3_lock_mode all)"
+    mkdir -p "$tdir/root/run/dnsctl"
+    chmod 755 "$tdir/root/run/dnsctl"
+    out="$(run_in_env "$tdir" dns off 2>&1)"
+    assert_eq "$(stat -c %a "$tdir/root/run/dnsctl" 2>/dev/null || echo missing)" "700" "loose lock directory mode is tightened to 0700"
+
+    # 3d. Lock directory owned by someone else is refused.
+    tdir="$(setup_env r3_lock_owner all)"
+    mkdir -p "$tdir/root/run/dnsctl"
+    chmod 700 "$tdir/root/run/dnsctl"
+    if chown 65534 "$tdir/root/run/dnsctl" 2>/dev/null; then
+        rc=0; out="$(run_in_env "$tdir" dns off 2>&1)" || rc=$?
+        assert_eq "$rc" "10" "wrong-owner lock directory is refused with exit 10"
+        assert_contains "$out" "owned" "wrong-owner lock directory refusal is explained"
+    else
+        pass_msg "wrong-owner lock directory test skipped (cannot chown)"
+        pass_msg "wrong-owner lock directory refusal explanation skipped"
+    fi
+
+    # 3e. Lock contention on the dedicated directory still blocks mutations.
+    tdir="$(setup_env r3_lock_contention all)"
+    run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
+    mkdir -p "$tdir/root/run/dnsctl"
+    (
+        flock -x 9
+        sleep 1
+    ) 9<"$tdir/root/run/dnsctl" &
+    local holder=$!
+    sleep 0.1
+    rc=0; out="$(run_in_env "$tdir" dns on --no-verify 2>&1)" || rc=$?
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    assert_eq "$rc" "6" "dedicated lock directory contention exits 6"
+    assert_contains "$out" "Another dns command is already running" "dedicated lock contention message is clear"
+
+    # 4. No literal newline inside a printf format in cmd_off.
+    assert_eq "$(grep -c "printf '\[INFO\] Manual recovery commands:$" "$DNS_BIN")" "0" "cmd_off printf uses literal \\n escape, not a real newline"
+}
+
+# 30. Regression (VM round 2): drift vs saved config/profiles, lock-fd
+# inheritance by orphan probe children, uninstall --dry-run directory wording.
+test_vm_round2_fixes() {
+    local tdir out rc=0 pid i
+    # --- Drift: editing the override itself must warn (VM finding) ---
+    tdir="$(setup_env vm2_status NetworkManager)"
+    run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
+    run_in_env "$tdir" dns set work 9.9.9.9 >/dev/null
+    run_in_env "$tdir" dns on --no-verify >/dev/null
+    out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+    assert_not_contains "$out" "DNS drift detected" "no drift warning when active matches saved default"
+    sed -i 's/^servers=.*/servers=8.8.8.8/' "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf"
+    printf 'nameserver 8.8.8.8\n' > "$tdir/root/etc/resolv.conf"
+    out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+    assert_contains "$out" "DNS drift detected" "edited override servers trigger drift warning"
+    assert_contains "$out" "8.8.8.8" "drift warning shows actual edited server"
+    assert_contains "$out" "1.1.1.1" "drift warning shows saved default candidate"
+    assert_contains "$out" "9.9.9.9" "drift warning shows saved profile candidate"
+    # Active profile matching a saved profile must not false-alarm.
+    run_in_env "$tdir" dns off >/dev/null
+    run_in_env "$tdir" dns on work --no-verify >/dev/null
+    out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+    assert_not_contains "$out" "DNS drift detected" "no drift warning when active matches a saved profile"
+    # resolv.conf diverging from the override still warns.
+    printf 'nameserver 192.168.1.99\n' > "$tdir/root/etc/resolv.conf"
+    out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+    assert_contains "$out" "DNS drift detected" "resolv.conf divergence from override still warns"
+    # Override active with no saved config at all: visible via Saved: none,
+    # but no drift claim (may belong to another user / legacy state).
+    tdir="$(setup_env vm2_noconfig NetworkManager)"
+    printf '# Managed by dns; do not edit manually.\n[global-dns-domain-*]\nservers=8.8.8.8\n' \
+        > "$tdir/root/run/NetworkManager/conf.d/99-dnsctl.conf"
+    printf 'nameserver 8.8.8.8\n' > "$tdir/root/etc/resolv.conf"
+    out="$(run_in_env "$tdir" dns status --fast 2>&1)"
+    assert_contains "$out" "Saved      : none" "no-config status shows Saved none"
+    assert_not_contains "$out" "DNS drift detected" "no drift warning when no saved config exists"
+
+    # --- Lock fds must not be inherited by probe children (VM finding) ---
+    tdir="$(setup_env vm2_lock_inherit NetworkManager)"
+    cat > "$tdir/bin/dig" <<'EOF'
+#!/usr/bin/env bash
+printf 'ready\n' > "${DNS_ROOT}/dig-ready"
+exec /usr/bin/sleep 5
+EOF
+    chmod +x "$tdir/bin/dig"
+    run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
+    ( exec env HOME="$tdir/home" DNS_TEST_MODE=1 DNS_ROOT="$tdir/root" \
+        DNS_BIN_DIR="$tdir/localbin" DNS_CONFIG_DIR="$tdir/home/.config/dns" \
+        MOCK_LOG="$tdir/log/calls.log" \
+        PATH="$tdir/bin:$tdir/localbin:/usr/bin:/bin" dns on ) >"$tdir/log/on.log" 2>&1 &
+    pid=$!
+    for i in $(seq 1 50); do [ -e "$tdir/root/dig-ready" ] && break; sleep 0.1; done
+    assert_exists "$tdir/root/dig-ready" "verify probe child started before kill -9"
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    assert_exists "$tdir/root/run/dnsctl/dns.journal" "journal remains after kill -9 during verify"
+    rc=0; out="$(run_in_env "$tdir" dns recover 2>&1)" || rc=$?
+    assert_eq "$rc" "0" "recover immediately after kill -9 is not blocked by orphan probe child"
+    assert_not_contains "$out" "already running" "recover after kill -9 does not claim another command is running"
+    assert_absent "$tdir/root/run/dnsctl/dns.journal" "recover after kill -9 clears journal"
+    assert_eq "$(cat "$tdir/root/etc/resolv.conf")" "nameserver 192.168.1.1" "recover after kill -9 restores baseline resolv.conf"
+
+    # --- uninstall --dry-run directory wording ---
+    tdir="$(setup_env vm2_dryrun_dir NetworkManager)"
+    run_in_env "$tdir" dns set 1.1.1.1 >/dev/null
+    out="$(run_in_env "$tdir" dns uninstall --dry-run 2>&1)"
+    assert_contains "$out" "Would remove empty directory $tdir/home/.config/dns" "dry-run says config dir will be removed when only config is inside"
+    assert_not_contains "$out" "contains unrelated files" "dry-run does not claim unrelated files when only config is inside"
+    touch "$tdir/home/.config/dns/unrelated.txt"
+    out="$(run_in_env "$tdir" dns uninstall --dry-run 2>&1)"
+    assert_contains "$out" "Would keep non-empty directory" "dry-run keeps config dir with a truly unrelated file"
+}
+
 
 test_install_single_command_no_legacy
 test_cli_surface_and_unset_refusal
@@ -1326,6 +1992,10 @@ test_single_active_override_on_set_and_on
 test_resolved_live_drift_and_unreadable
 test_uninstall_restores_resolved_prior_settings
 test_transactional_manager_switch
+test_p1_hardening
+test_review_fixes
+test_review_round3
+test_vm_round2_fixes
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

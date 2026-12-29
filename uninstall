@@ -2,39 +2,135 @@
 # Linux-only uninstaller launcher for dns (local clone or remote curl | bash).
 set -euo pipefail
 
-DEFAULT_REF="v1.0.1"
+DEFAULT_REF="v1.0.2"
 BASE_URL="${DNS_BASE_URL:-https://raw.githubusercontent.com/um-ellie/dnsctl/${DEFAULT_REF}}"
 SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
     SCRIPT_DIR="$(CDPATH="" cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-download_and_validate() {
+fail() { printf '[FAIL] %s\n' "$1" >&2; exit 1; }
+
+# Remote downloads are HTTPS-only (base URL and redirects), time- and
+# size-bounded, syntax-checked, version-checked, and checksum-verified when a
+# SHA256SUMS manifest or an explicit expected hash is available. Syntax and
+# version checks alone do not prove authenticity; HTTPS + the pinned tag are
+# the trust anchor until signed release checksums exist.
+validate_base_url() {
+    case "$BASE_URL" in
+        https://*) ;;
+        *)
+            if [ "${DNS_ALLOW_INSECURE_BASE_URL:-}" = "1" ]; then
+                printf '[WARN] Using non-HTTPS DNS_BASE_URL because DNS_ALLOW_INSECURE_BASE_URL=1: %s\n' "$BASE_URL" >&2
+            else
+                fail "Refusing non-HTTPS DNS_BASE_URL: $BASE_URL (set DNS_ALLOW_INSECURE_BASE_URL=1 only for a trusted local mirror)."
+            fi ;;
+    esac
+    BASE_URL="${BASE_URL%/}"
+}
+
+download_file() {
     local url="$1" dest="$2"
-    if ! curl -fsSL "$url" -o "$dest"; then
-        printf '[FAIL] Download failed: %s\n' "$url" >&2
-        return 1
+    local -a curl_args=(-fsSL --connect-timeout 10 --max-time 60 --max-filesize 1048576)
+    if [ "${DNS_ALLOW_INSECURE_BASE_URL:-}" != "1" ]; then
+        curl_args+=(--proto '=https' --proto-redir '=https')
     fi
-    if [ ! -s "$dest" ]; then
-        printf '[FAIL] Downloaded file is empty: %s\n' "$url" >&2
-        return 1
-    fi
-    if ! bash -n "$dest" >/dev/null 2>&1; then
-        printf '[FAIL] Downloaded file is invalid or incomplete: %s\n' "$url" >&2
-        return 1
+    curl "${curl_args[@]}" "$url" -o "$dest"
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
     fi
 }
+
+# verify_download <file> <kind:dns|install> <expected-sha256-or-empty>
+verify_download() {
+    local file="$1" kind="$2" expected_sha="${3:-}"
+    [ -s "$file" ] || { printf '[FAIL] Downloaded file is empty: %s\n' "$file" >&2; return 1; }
+    bash -n "$file" 2>/dev/null || { printf '[FAIL] Downloaded file is invalid or incomplete: %s\n' "$file" >&2; return 1; }
+    local found=""
+    case "$kind" in
+        dns) found="$(sed -n 's/^DNS_VERSION="\(.*\)"$/\1/p' "$file" | head -n 1)" ;;
+        install) found="$(sed -n 's/^EXPECTED_VERSION="\(.*\)"$/\1/p' "$file" | head -n 1)" ;;
+    esac
+    if [ "$found" != "$DEFAULT_REF" ]; then
+        printf '[FAIL] Downloaded %s reports version %s, expected %s; refusing.\n' "$kind" "${found:-unknown}" "$DEFAULT_REF" >&2
+        return 1
+    fi
+    if [ -n "$expected_sha" ]; then
+        local actual
+        actual="$(sha256_of "$file")"
+        if [ -z "$actual" ] || [ "$actual" != "$expected_sha" ]; then
+            printf '[FAIL] Checksum mismatch for %s (expected %s, got %s); refusing.\n' "$file" "$expected_sha" "${actual:-unavailable}" >&2
+            return 1
+        fi
+    fi
+}
+
+# Fetch SHA256SUMS if the release provides one, setting CHECKSUMS_PRESENT,
+# INSTALL_SHA, and DNS_SHA as globals. Values are never passed through a
+# whitespace-joined string: an empty first hash used to shift the dns hash
+# into the installer slot and silently skip verification. Absence of the
+# manifest is a warning, not silent trust: HTTPS + pinned tag remain the
+# anchor. A present manifest missing a needed entry fails closed (callers
+# check the entries they require).
+CHECKSUMS_PRESENT=0
+INSTALL_SHA=""
+DNS_SHA=""
+fetch_checksums() {
+    local sums_file="$1"
+    CHECKSUMS_PRESENT=0
+    INSTALL_SHA="${DNS_EXPECTED_SHA256_INSTALL_SH:-}"
+    DNS_SHA="${DNS_EXPECTED_SHA256_DNS:-}"
+    if download_file "$BASE_URL/SHA256SUMS" "$sums_file" 2>/dev/null && [ -s "$sums_file" ]; then
+        CHECKSUMS_PRESENT=1
+        local install_sha dns_sha
+        install_sha="$(awk '$2 == "linux/install.sh" || $2 == "./linux/install.sh" {print $1; exit}' "$sums_file")"
+        dns_sha="$(awk '$2 == "linux/bin/dns" || $2 == "./linux/bin/dns" {print $1; exit}' "$sums_file")"
+        [ -n "$INSTALL_SHA" ] || INSTALL_SHA="$install_sha"
+        [ -n "$DNS_SHA" ] || DNS_SHA="$dns_sha"
+    else
+        printf '[WARN] No SHA256SUMS manifest at %s; relying on HTTPS, the pinned tag %s, and version checks.\n' "$BASE_URL" "$DEFAULT_REF" >&2
+    fi
+}
+
+# Fail closed when a present SHA256SUMS lacks an entry this launcher needs.
+require_checksum() {
+    local sha="$1" entry="$2"
+    if [ "$CHECKSUMS_PRESENT" -eq 1 ] && [ -z "$sha" ]; then
+        fail "SHA256SUMS is missing an entry for $entry; refusing to continue without verification."
+    fi
+}
+
+usage() {
+    printf 'Usage: uninstall [--dry-run] [-h|--help]\n'
+}
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) ;;
+        *) printf '[FAIL] Unknown uninstaller argument: %s\n' "$arg" >&2; usage >&2; exit 1 ;;
+    esac
+done
 
 OS_NAME="$(uname -s 2>/dev/null || echo unknown)"
 case "$OS_NAME" in
     Linux)
         if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/linux/bin/dns" ]; then
+            printf '[INFO] Using local clone at %s\n' "$SCRIPT_DIR"
             exec bash "$SCRIPT_DIR/linux/bin/dns" uninstall "$@"
         fi
+        validate_base_url
         TMP_DIR="$(mktemp -d)"
         trap 'rm -rf "$TMP_DIR"' EXIT
         printf '[INFO] Downloading dns executable from %s\n' "$BASE_URL"
-        download_and_validate "$BASE_URL/linux/bin/dns" "$TMP_DIR/dns"
+        fetch_checksums "$TMP_DIR/SHA256SUMS"
+        require_checksum "$DNS_SHA" "linux/bin/dns"
+        download_file "$BASE_URL/linux/bin/dns" "$TMP_DIR/dns" || fail "Download failed: $BASE_URL/linux/bin/dns"
+        verify_download "$TMP_DIR/dns" dns "$DNS_SHA" || exit 1
         chmod +x "$TMP_DIR/dns"
         bash "$TMP_DIR/dns" uninstall "$@"
         ;;

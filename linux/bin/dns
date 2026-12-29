@@ -3,9 +3,31 @@
 # Supports openresolv, NetworkManager, and systemd-resolved with exact rollback.
 set -euo pipefail
 
-ROOT="${DNS_ROOT:-}"
+# DNS_ROOT and other path overrides are test-only: they are honored solely when
+# DNS_TEST_MODE=1 is set explicitly (the mock-root test harness does this).
+# In normal use -- and always for privileged operations -- system paths are
+# fixed, so a controlled environment cannot redirect root file operations.
+TEST_MODE=0
+[ "${DNS_TEST_MODE:-}" = "1" ] && TEST_MODE=1
+ROOT=""
+if [ "$TEST_MODE" -eq 1 ] && [ -n "${DNS_ROOT:-}" ]; then
+    case "$DNS_ROOT" in
+        /*) ROOT="${DNS_ROOT%/}" ;;
+    esac
+fi
 PATH="$PATH:${ROOT}/usr/sbin:${ROOT}/sbin"
 export PATH
+
+# Canonical path of this executable, resolved before any elevation so sudo
+# re-executes exactly the file that was invoked (never a PATH/relative guess).
+SELF_PATH="$0"
+case "$SELF_PATH" in
+    */*) ;;
+    *) SELF_PATH="$(command -v "$SELF_PATH" 2>/dev/null || printf '%s' "$SELF_PATH")" ;;
+esac
+if command -v readlink >/dev/null 2>&1; then
+    SELF_PATH="$(readlink -f "$SELF_PATH" 2>/dev/null || printf '%s' "$SELF_PATH")"
+fi
 
 log_ok()   { printf '[OK] %s\n' "$1"; }
 log_skip() { printf '[SKIP] %s\n' "$1"; }
@@ -15,10 +37,15 @@ log_dry()  { printf '[DRY-RUN] %s\n' "$1"; }
 die()      { log_fail "$1"; exit "${2:-1}"; }
 
 CURRENT_CLI_NAME="dns"
-RESOLVCONF_IFACE="dns"
-NM_DROPIN_NAME="99-dns.conf"
+# Unique namespaces (v1.0.2+). Legacy names from <=v1.0.1 are still recognized
+# and migrated/removed so existing users are not stranded.
+RESOLVCONF_IFACE="dns-personal"
+LEGACY_RESOLVCONF_IFACE="dns"
+NM_DROPIN_NAME="99-dnsctl.conf"
+LEGACY_NM_DROPIN_NAME="99-dns.conf"
 RESOLVED_STATE_NAME="dns.resolved.state"
 LOCK_NAME="dns.lock"
+JOURNAL_NAME="dns.journal"
 shared_trim() {
     local s="$1"
     s="${s#"${s%%[![:space:]]*}"}"
@@ -42,11 +69,81 @@ shared_path_present() {
     [ -e "$1" ] || [ -L "$1" ]
 }
 
+# fsync a file or directory when the platform supports it (best effort).
+fsync_path() {
+    sync "$1" 2>/dev/null || true
+}
+
+# True if $1 is an absolute path with no newline and no ".." component
+# (safe to store in manifests; ".." would let a textual prefix check lie
+# about where the path actually resolves).
+is_safe_abs_path() {
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *$'\n'*) return 1 ;;
+    esac
+    case "/$1/" in
+        */../*) return 1 ;;
+    esac
+    return 0
+}
+
+# Print $1 with symlinks resolved for the longest existing ancestor; any
+# non-existent tail is appended lexically (callers reject ".." first, so the
+# tail cannot climb back out of the resolved ancestor).
+canonicalize_path() {
+    local p="$1" tail="" resolved=""
+    while [ ! -e "$p" ] && [ ! -L "$p" ] && [ "$p" != "/" ]; do
+        tail="/$(basename "$p")${tail}"
+        p="$(dirname "$p")"
+    done
+    resolved="$(readlink -f "$p" 2>/dev/null || printf '%s' "$p")"
+    if [ -n "$tail" ]; then
+        printf '%s%s' "${resolved%/}" "$tail"
+    else
+        printf '%s' "$resolved"
+    fi
+}
+
+# True if $1 equals $2 or lives underneath it AFTER resolving symlinks in
+# existing components. A purely textual check is not enough: "$HOME/../etc/x"
+# and a symlinked component inside Home both escape while looking contained.
+path_under() {
+    local cand="$1" base="$2" cand_c="" base_c=""
+    case "/$cand/" in
+        */../*) return 1 ;;
+    esac
+    cand_c="$(canonicalize_path "$cand")"
+    base_c="$(canonicalize_path "$base")"
+    if [ "$base_c" = "/" ]; then
+        case "$cand_c" in
+            /*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    case "$cand_c" in
+        "$base_c"|"$base_c"/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# External commands must never inherit the lock fds (8=config, 9=system).
+# A probe/backend child that outlives a kill -9 of dns would otherwise keep
+# the flock and block the very `dns recover` meant to clean up after the
+# crash (observed on a real VM: recover exited 6 until dig timed out).
+# This is done with inline `8>&- 9>&-` redirections at each call site, NOT
+# a wrapper function: a function in a pipeline or command substitution runs
+# in a subshell copy of dns, which would itself inherit (and hold) the
+# locks and swallow signals meant for the main process.
+
 shared_run_priv() {
     if [ "$(id -u)" -eq 0 ]; then
-        "$@"
+        "$@" 8>&- 9>&-
     elif command -v sudo >/dev/null 2>&1; then
-        sudo -- "$@"
+        sudo -- "$@" 8>&- 9>&-
     else
         return 127
     fi
@@ -61,7 +158,7 @@ resolve_invoker_home() {
     if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
         local entry="" home_dir="" uid="" gid=""
         if command -v getent >/dev/null 2>&1; then
-            entry="$(getent passwd "$SUDO_USER" 2>/dev/null || true)"
+            entry="$(exec 8>&- 9>&-; getent passwd "$SUDO_USER" 2>/dev/null || true)"
         fi
         IFS=: read -r _ _ uid gid _ home_dir _ <<< "$entry"
         if [ -n "$home_dir" ] && [[ "$home_dir" == /* ]] && [ -d "$home_dir" ]; then
@@ -82,7 +179,11 @@ is_openresolv_available() {
 
 openresolv_iface_active() {
     local iface="$1"
-    [ -n "$(resolvconf -l "$iface" 2>/dev/null || true)" ] || shared_path_present "${ROOT}/run/resolvconf/interfaces/${iface}"
+    [ -n "$(exec 8>&- 9>&-; resolvconf -l "$iface" 2>/dev/null || true)" ] || shared_path_present "${ROOT}/run/resolvconf/interfaces/${iface}"
+}
+
+openresolv_any_active() {
+    openresolv_iface_active "$RESOLVCONF_IFACE" || openresolv_iface_active "$LEGACY_RESOLVCONF_IFACE"
 }
 
 # Return 0 only if file is a regular non-symlink file starting with the managed dns marker.
@@ -93,11 +194,36 @@ is_managed_nm_dropin() {
     [ "$first_line" = "$NM_MARKER" ]
 }
 
+# True if a resolved state file is ours: new marker, or legacy format carrying
+# both INTERFACE and SERVERS keys (<=v1.0.1). Anything else is unmanaged.
+is_managed_resolved_state() {
+    local file="$1"
+    [ ! -L "$file" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
+    if [ "$(shared_read_kv "$file" "MANAGED_BY" || true)" = "dnsctl" ]; then
+        return 0
+    fi
+    [ -n "$(shared_read_kv "$file" "INTERFACE" || true)" ] && shared_read_kv "$file" "SERVERS" >/dev/null 2>&1
+}
+
+# True if a file looks like an installed dns executable (ownership check).
+is_managed_binary() {
+    local file="$1"
+    [ ! -L "$file" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
+    head -n 5 "$file" 2>/dev/null | grep -q '^# dns - ' || grep -q '^DNS_VERSION=' "$file" 2>/dev/null
+}
+
+# True if a file looks like the dns Bash completion script.
+is_managed_completion() {
+    local file="$1"
+    [ ! -L "$file" ] && [ -f "$file" ] && [ -r "$file" ] || return 1
+    grep -q '_dns_complete' "$file" 2>/dev/null
+}
+
 # Remove an old tool-managed /etc/NetworkManager/conf.d/99-dns.conf without ever touching unmanaged files.
 # Sets OLD_NM_REMOVED=1 when a managed file is removed (or would be in dry-run).
 cleanup_old_etc_nm_dropin() {
     local dry_run="${1:-0}"
-    local old_dropin="${ROOT}/etc/NetworkManager/conf.d/${NM_DROPIN_NAME}"
+    local old_dropin="${ROOT}/etc/NetworkManager/conf.d/${LEGACY_NM_DROPIN_NAME}"
     OLD_NM_REMOVED=0
     shared_path_present "$old_dropin" || return 0
     if ! is_managed_nm_dropin "$old_dropin"; then
@@ -110,16 +236,14 @@ cleanup_old_etc_nm_dropin() {
         return 0
     fi
     if rm -f "$old_dropin" 2>/dev/null && ! shared_path_present "$old_dropin"; then
-        log_ok "Removed old managed NetworkManager drop-in: $old_dropin"
         OLD_NM_REMOVED=1
-        return 0
+    elif [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1 \
+        && sudo -- rm -f "$old_dropin" 8>&- 9>&- >/dev/null 2>&1 && ! shared_path_present "$old_dropin"; then
+        OLD_NM_REMOVED=1
     fi
-    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-        if sudo -- rm -f "$old_dropin" >/dev/null 2>&1 && ! shared_path_present "$old_dropin"; then
-            log_ok "Removed old managed NetworkManager drop-in: $old_dropin"
-            OLD_NM_REMOVED=1
-            return 0
-        fi
+    if [ "$OLD_NM_REMOVED" -eq 1 ]; then
+        log_ok "Removed old managed NetworkManager drop-in: $old_dropin"
+        return 0
     fi
     log_fail "Could not remove old managed NetworkManager drop-in: $old_dropin"
     return 1
@@ -129,11 +253,18 @@ run_uninstall() {
     local dry_run="${1:-0}"
     local nm_dir="${ROOT}/run/NetworkManager/conf.d"
     local nm_dropin="${nm_dir}/${NM_DROPIN_NAME}"
-    local old_nm_dir="${ROOT}/etc/NetworkManager/conf.d"
-    local old_nm_dropin="${old_nm_dir}/${NM_DROPIN_NAME}"
+    local legacy_nm_dropin="${nm_dir}/${LEGACY_NM_DROPIN_NAME}"
+    local old_nm_dropin="${ROOT}/etc/NetworkManager/conf.d/${LEGACY_NM_DROPIN_NAME}"
     local resolved_state="${ROOT}/run/${RESOLVED_STATE_NAME}"
+    local journal_file="${RUNTIME_DIR}/${JOURNAL_NAME}"
     local lock_file="${ROOT}/run/${LOCK_NAME}"
-    local cfg_file="${CONFIG_FILE:-${CONFIG_DIR}/config}"
+    # Install manifest (when present) is authoritative for custom locations;
+    # otherwise fall back to current environment/defaults.
+    local bin_file="${MANIFEST_BIN_FILE:-$BIN_DIR/$CURRENT_CLI_NAME}"
+    local comp_file="${MANIFEST_COMPLETION_FILE:-${DNS_COMPLETION_FILE:-${XDG_DATA_HOME:-${INVOKER_HOME}/.local/share}/bash-completion/completions/dns}}"
+    local cfg_file="${MANIFEST_CONFIG_FILE:-${CONFIG_FILE:-${CONFIG_DIR}/config}}"
+    local cfg_dir="${MANIFEST_CONFIG_DIR:-$CONFIG_DIR}"
+    local manifest_file="${MANIFEST_FILE:-}"
 
     local removed_count=0 nm_reload_needed=0 nm_reload_failed=0
     local -a remaining=() manual_hints=()
@@ -184,35 +315,41 @@ run_uninstall() {
 
     shopt -s nullglob
 
-    # 1. openresolv override
+    # 1. openresolv overrides (current + legacy interface names)
     local iface
     if is_openresolv_available; then
-        iface="$RESOLVCONF_IFACE"
-        if openresolv_iface_active "$iface"; then
-            if [ "$dry_run" -eq 1 ]; then
-                log_dry "Would revert openresolv interface '$iface' (resolvconf -d $iface)"
-                removed_count=$((removed_count + 1))
-            elif shared_run_priv resolvconf -d "$iface" >/dev/null 2>&1 && ! openresolv_iface_active "$iface"; then
-                log_ok "Reverted openresolv interface '$iface'"
-                removed_count=$((removed_count + 1))
-            else
-                log_fail "Failed to revert openresolv interface '$iface'"
-                _u_add_remaining "openresolv interface '$iface'" "sudo resolvconf -d $iface"
+        for iface in "$RESOLVCONF_IFACE" "$LEGACY_RESOLVCONF_IFACE"; do
+            if openresolv_iface_active "$iface"; then
+                if [ "$dry_run" -eq 1 ]; then
+                    log_dry "Would revert openresolv interface '$iface' (resolvconf -d $iface)"
+                    removed_count=$((removed_count + 1))
+                elif shared_run_priv resolvconf -d "$iface" >/dev/null 2>&1 && ! openresolv_iface_active "$iface"; then
+                    log_ok "Reverted openresolv interface '$iface'"
+                    removed_count=$((removed_count + 1))
+                else
+                    log_fail "Failed to revert openresolv interface '$iface'"
+                    _u_add_remaining "openresolv interface '$iface'" "sudo resolvconf -d $iface"
+                fi
             fi
-        fi
+        done
     fi
 
-    # 2. Ephemeral NetworkManager drop-in (/run) and safe migration cleanup of old managed /etc drop-in
+    # 2. Ephemeral NetworkManager drop-ins (/run, current + legacy names, managed only)
+    #    and safe migration cleanup of old managed /etc drop-in
     local f
-    for f in "$nm_dropin" "$nm_dir"/"${NM_DROPIN_NAME}".??????; do
+    for f in "$nm_dropin" "$legacy_nm_dropin"; do
         if shared_path_present "$f"; then
-            if [ "$f" = "$nm_dropin" ]; then
+            if is_managed_nm_dropin "$f"; then
                 nm_reload_needed=1
+                _u_rm_target "$f" "sudo rm -f \"$f\""
+            else
+                log_warn "Unmanaged file left untouched: $f (not created by dns)"
             fi
-            _u_rm_target "$f" "sudo rm -f \"$f\""
         fi
     done
-    local OLD_NM_REMOVED=0
+    for f in "$nm_dir"/"${NM_DROPIN_NAME}".?????? "$nm_dir"/"${LEGACY_NM_DROPIN_NAME}".??????; do
+        _u_rm_target "$f" "sudo rm -f \"$f\""
+    done
     if shared_path_present "$old_nm_dropin"; then
         if is_managed_nm_dropin "$old_nm_dropin"; then
             nm_reload_needed=1
@@ -224,7 +361,7 @@ run_uninstall() {
     if [ "$nm_reload_needed" -eq 1 ]; then
         if [ "$dry_run" -eq 1 ]; then
             log_dry "Would reload NetworkManager configuration (nmcli general reload conf)"
-        elif command -v nmcli >/dev/null 2>&1 && [ "$(nmcli -t -f RUNNING general 2>/dev/null || true)" = "running" ]; then
+        elif command -v nmcli >/dev/null 2>&1 && [ "$(exec 8>&- 9>&-; nmcli -t -f RUNNING general 2>/dev/null || true)" = "running" ]; then
             if shared_run_priv nmcli general reload conf >/dev/null 2>&1; then
                 log_ok "Reloaded NetworkManager configuration"
             else
@@ -237,71 +374,132 @@ run_uninstall() {
         fi
     fi
 
-    # 3. systemd-resolved state and atomic temp leftovers
+    # 3. systemd-resolved state (managed only) and atomic temp leftovers
     if shared_path_present "$resolved_state"; then
-        iface="$(shared_read_kv "$resolved_state" "INTERFACE" || true)"
-        if [ "$dry_run" -eq 1 ]; then
-            if [ -n "$iface" ]; then
-                log_dry "Would revert systemd-resolved interface '$iface' (resolvectl revert $iface)"
-            else
-                log_dry "Would remove unreadable systemd-resolved state file $resolved_state"
-            fi
-            log_dry "Would remove $resolved_state"
-            removed_count=$((removed_count + 1))
-        elif [ -n "$iface" ] && command -v resolvectl >/dev/null 2>&1; then
-            local p_cap p_dns p_dom p_dr
-            p_cap="$(shared_read_kv "$resolved_state" "PREV_CAPTURED" || echo 0)"
-            p_dns="$(shared_read_kv "$resolved_state" "PREV_DNS" || true)"
-            p_dom="$(shared_read_kv "$resolved_state" "PREV_DOMAINS" || true)"
-            p_dr="$(shared_read_kv "$resolved_state" "PREV_DEFAULT_ROUTE" || true)"
-            if resolved_restore_link_state "$iface" "$p_cap" "$p_dns" "$p_dom" "$p_dr"; then
-                log_ok "Restored systemd-resolved interface '$iface'"
-                removed_count=$((removed_count + 1))
-                _u_rm_target "$resolved_state" "sudo rm -f \"$resolved_state\""
-            else
-                log_fail "Failed to restore exact prior systemd-resolved settings for interface '$iface'"
-                _u_add_remaining "systemd-resolved interface '$iface' (state: $resolved_state)" "sudo resolvectl revert $iface && sudo rm -f \"$resolved_state\""
-            fi
-        elif [ -n "$iface" ]; then
-            log_fail "resolvectl not found; cannot revert systemd-resolved interface '$iface'"
-            _u_add_remaining "systemd-resolved interface '$iface' (state: $resolved_state)" "sudo resolvectl revert $iface && sudo rm -f \"$resolved_state\""
+        if ! is_managed_resolved_state "$resolved_state"; then
+            log_warn "Unmanaged file left untouched: $resolved_state (not created by dns)"
+            _u_add_remaining "$resolved_state" "inspect and remove manually: sudo rm -f \"$resolved_state\""
         else
-            log_warn "No INTERFACE recorded in $resolved_state; removing stale state file"
-            _u_rm_target "$resolved_state" "sudo rm -f \"$resolved_state\""
+            iface="$(shared_read_kv "$resolved_state" "INTERFACE" || true)"
+            if [ "$dry_run" -eq 1 ]; then
+                if [ -n "$iface" ]; then
+                    log_dry "Would revert systemd-resolved interface '$iface' (resolvectl revert $iface)"
+                else
+                    log_dry "Would remove unreadable systemd-resolved state file $resolved_state"
+                fi
+                log_dry "Would remove $resolved_state"
+                removed_count=$((removed_count + 1))
+            elif [ -n "$iface" ] && command -v resolvectl >/dev/null 2>&1; then
+                local p_cap p_dns p_dom p_dr
+                p_cap="$(shared_read_kv "$resolved_state" "PREV_CAPTURED" || echo 0)"
+                p_dns="$(shared_read_kv "$resolved_state" "PREV_DNS" || true)"
+                p_dom="$(shared_read_kv "$resolved_state" "PREV_DOMAINS" || true)"
+                p_dr="$(shared_read_kv "$resolved_state" "PREV_DEFAULT_ROUTE" || true)"
+                if resolved_restore_link_state "$iface" "$p_cap" "$p_dns" "$p_dom" "$p_dr"; then
+                    log_ok "Restored systemd-resolved interface '$iface'"
+                    removed_count=$((removed_count + 1))
+                    _u_rm_target "$resolved_state" "sudo rm -f \"$resolved_state\""
+                else
+                    log_fail "Failed to restore exact prior systemd-resolved settings for interface '$iface'"
+                    _u_add_remaining "systemd-resolved interface '$iface' (state: $resolved_state)" "sudo resolvectl revert $iface && sudo rm -f \"$resolved_state\""
+                fi
+            elif [ -n "$iface" ]; then
+                log_fail "resolvectl not found; cannot revert systemd-resolved interface '$iface'"
+                _u_add_remaining "systemd-resolved interface '$iface' (state: $resolved_state)" "sudo resolvectl revert $iface && sudo rm -f \"$resolved_state\""
+            else
+                log_warn "No INTERFACE recorded in $resolved_state; removing stale state file"
+                _u_rm_target "$resolved_state" "sudo rm -f \"$resolved_state\""
+            fi
         fi
     fi
     for f in "${ROOT}/run"/"${RESOLVED_STATE_NAME}".??????; do
         _u_rm_target "$f" "sudo rm -f \"$f\""
     done
 
-    # 4. Transient lock file
-    _u_rm_target "$lock_file" "sudo rm -f \"$lock_file\""
+    # 4. Transaction journal (interrupted apply/rollback), managed only
+    if shared_path_present "$journal_file"; then
+        if [ "$(shared_read_kv "$journal_file" "MANAGED_BY" || true)" = "dnsctl" ]; then
+            log_warn "Interrupted transaction journal found: $journal_file (overrides above were reverted)"
+            _u_rm_target "$journal_file" "sudo rm -f \"$journal_file\""
+        else
+            log_warn "Unmanaged file left untouched: $journal_file (not created by dns)"
+        fi
+    fi
 
-    # 5. User binary
-    _u_rm_target "$BIN_DIR/$CURRENT_CLI_NAME" "rm -f \"$BIN_DIR/$CURRENT_CLI_NAME\""
+    for f in "$RUNTIME_DIR"/"${JOURNAL_NAME}".??????; do
+        _u_rm_target "$f" "sudo rm -f \"$f\""
+    done
 
-    # 6. User Home config, Bash completion file, and atomic temp leftovers; rmdir config dir only if empty
-    local comp_file="${DNS_COMPLETION_FILE:-${XDG_DATA_HOME:-${INVOKER_HOME}/.local/share}/bash-completion/completions/dns}"
-    _u_rm_target "$comp_file" "rm -f \"$comp_file\""
+    # 5. Transient lock/runtime directory: intentionally left in place.
+    #    Deleting a lock directory another process may hold would let a
+    #    third process create a fresh one and mutate concurrently. It
+    #    lives on tmpfs and vanishes on reboot.
+    if shared_path_present "$lock_file"; then
+        printf '[INFO] Transient lock file %s is left in place (tmpfs; removed on reboot) to avoid lock races.\n' "$lock_file"
+    fi
+    if [ -d "$RUNTIME_DIR" ]; then
+        printf '[INFO] Runtime lock directory %s is left in place (tmpfs; removed on reboot) to avoid lock races.\n' "$RUNTIME_DIR"
+    fi
+
+    # 6. User binary (ownership-checked; a foreign file named dns is never deleted)
+    if shared_path_present "$bin_file"; then
+        if is_managed_binary "$bin_file" || { [ -L "$bin_file" ] && [ -n "$manifest_file" ]; }; then
+            _u_rm_target "$bin_file" "rm -f \"$bin_file\""
+        else
+            log_warn "Unmanaged file left untouched: $bin_file (not created by dns)"
+            _u_add_remaining "$bin_file" "inspect and remove manually: rm -f \"$bin_file\""
+        fi
+    fi
+
+    # 7. Bash completion (ownership-checked), Home config, temp leftovers,
+    #    config lock, install manifest; rmdir config/manifest dirs only if empty
+    if shared_path_present "$comp_file"; then
+        if is_managed_completion "$comp_file"; then
+            _u_rm_target "$comp_file" "rm -f \"$comp_file\""
+        else
+            log_warn "Unmanaged file left untouched: $comp_file (not created by dns)"
+            _u_add_remaining "$comp_file" "inspect and remove manually: rm -f \"$comp_file\""
+        fi
+    fi
     _u_rm_target "$cfg_file" "rm -f \"$cfg_file\""
-    for f in "$CONFIG_DIR"/config.??????; do
+    for f in "$cfg_dir"/config.??????; do
         _u_rm_target "$f" "rm -f \"$f\""
     done
-    if [ -d "$CONFIG_DIR" ]; then
+    _u_rm_target "$cfg_dir/.lock" "rm -f \"$cfg_dir/.lock\""
+    if [ -n "$manifest_file" ]; then
+        _u_rm_target "$manifest_file" "rm -f \"$manifest_file\""
+        local manifest_dir
+        manifest_dir="$(dirname "$manifest_file")"
+        if [ "$dry_run" -eq 0 ] && [ -d "$manifest_dir" ]; then
+            rmdir "$manifest_dir" 2>/dev/null || true
+        fi
+    fi
+    if [ -d "$cfg_dir" ]; then
         if [ "$dry_run" -eq 1 ]; then
-            if [ -z "$(ls -A "$CONFIG_DIR" 2>/dev/null || true)" ]; then
-                log_dry "Would remove empty directory $CONFIG_DIR"
+            # The config, its temp leftovers, and the legacy .lock are all
+            # removed above, so only other entries keep the directory.
+            local entry base unrelated=0
+            for entry in "$cfg_dir"/* "$cfg_dir"/.[!.]*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                base="$(basename "$entry")"
+                case "$base" in
+                    config|.lock|config.??????) ;;
+                    *) unrelated=1 ;;
+                esac
+            done
+            if [ "$unrelated" -eq 0 ]; then
+                log_dry "Would remove empty directory $cfg_dir"
             else
-                log_dry "Would keep non-empty directory $CONFIG_DIR (contains unrelated files)"
+                log_dry "Would keep non-empty directory $cfg_dir (contains unrelated files)"
             fi
-        elif rmdir "$CONFIG_DIR" 2>/dev/null; then
-            log_ok "Removed empty directory $CONFIG_DIR"
+        elif rmdir "$cfg_dir" 2>/dev/null; then
+            log_ok "Removed empty directory $cfg_dir"
             removed_count=$((removed_count + 1))
-        elif [ -n "$(ls -A "$CONFIG_DIR" 2>/dev/null || true)" ]; then
-            log_skip "Kept non-empty directory $CONFIG_DIR (contains unrelated files)"
+        elif [ -n "$(ls -A "$cfg_dir" 2>/dev/null || true)" ]; then
+            log_skip "Kept non-empty directory $cfg_dir (contains unrelated files)"
         else
-            log_fail "Could not remove empty directory $CONFIG_DIR"
-            _u_add_remaining "$CONFIG_DIR" "rmdir \"$CONFIG_DIR\""
+            log_fail "Could not remove empty directory $cfg_dir"
+            _u_add_remaining "$cfg_dir" "rmdir \"$cfg_dir\""
         fi
     fi
 
@@ -316,34 +514,56 @@ run_uninstall() {
         return 0
     fi
 
-    # Post-uninstall verification pass
+    # Post-uninstall verification pass (lock file intentionally excluded)
     shopt -s nullglob
     if is_openresolv_available; then
-        iface="$RESOLVCONF_IFACE"
-        if openresolv_iface_active "$iface"; then
-            local seen=0 item
-            if [ "${#remaining[@]}" -gt 0 ]; then
-                for item in "${remaining[@]}"; do
-                    [ "$item" = "openresolv interface '$iface'" ] && seen=1
-                done
+        for iface in "$RESOLVCONF_IFACE" "$LEGACY_RESOLVCONF_IFACE"; do
+            if openresolv_iface_active "$iface"; then
+                local seen=0 item
+                if [ "${#remaining[@]}" -gt 0 ]; then
+                    for item in "${remaining[@]}"; do
+                        [ "$item" = "openresolv interface '$iface'" ] && seen=1
+                    done
+                fi
+                [ "$seen" -eq 0 ] && _u_add_remaining "openresolv interface '$iface'" "sudo resolvconf -d $iface"
             fi
-            [ "$seen" -eq 0 ] && _u_add_remaining "openresolv interface '$iface'" "sudo resolvconf -d $iface"
-        fi
+        done
     fi
-    for f in "$nm_dropin" "$nm_dir"/"${NM_DROPIN_NAME}".?????? \
-             "$resolved_state" "${ROOT}/run"/"${RESOLVED_STATE_NAME}".?????? \
-             "$lock_file"; do
+    for f in "$nm_dir"/"${NM_DROPIN_NAME}".?????? "$nm_dir"/"${LEGACY_NM_DROPIN_NAME}".?????? \
+             "${ROOT}/run"/"${RESOLVED_STATE_NAME}".??????; do
         _u_verify_absent "$f" "sudo rm -f \"$f\""
     done
+    if is_managed_nm_dropin "$nm_dropin"; then
+        _u_verify_absent "$nm_dropin" "sudo rm -f \"$nm_dropin\""
+    fi
+    if is_managed_nm_dropin "$legacy_nm_dropin"; then
+        _u_verify_absent "$legacy_nm_dropin" "sudo rm -f \"$legacy_nm_dropin\""
+    fi
     if is_managed_nm_dropin "$old_nm_dropin"; then
         _u_verify_absent "$old_nm_dropin" "sudo rm -f \"$old_nm_dropin\""
     fi
-    _u_verify_absent "$BIN_DIR/$CURRENT_CLI_NAME" "rm -f \"$BIN_DIR/$CURRENT_CLI_NAME\""
-    _u_verify_absent "$comp_file" "rm -f \"$comp_file\""
+    if is_managed_resolved_state "$resolved_state"; then
+        _u_verify_absent "$resolved_state" "sudo rm -f \"$resolved_state\""
+    fi
+    if [ "$(shared_read_kv "$journal_file" "MANAGED_BY" 2>/dev/null || true)" = "dnsctl" ]; then
+        _u_verify_absent "$journal_file" "sudo rm -f \"$journal_file\""
+    fi
+    for f in "$RUNTIME_DIR"/"${JOURNAL_NAME}".??????; do
+        _u_verify_absent "$f" "sudo rm -f \"$f\""
+    done
+    if is_managed_binary "$bin_file"; then
+        _u_verify_absent "$bin_file" "rm -f \"$bin_file\""
+    fi
+    if is_managed_completion "$comp_file"; then
+        _u_verify_absent "$comp_file" "rm -f \"$comp_file\""
+    fi
     _u_verify_absent "$cfg_file" "rm -f \"$cfg_file\""
-    for f in "$CONFIG_DIR"/config.??????; do
+    for f in "$cfg_dir"/config.??????; do
         _u_verify_absent "$f" "rm -f \"$f\""
     done
+    if [ -n "$manifest_file" ]; then
+        _u_verify_absent "$manifest_file" "rm -f \"$manifest_file\""
+    fi
     shopt -u nullglob
 
     if [ "${#remaining[@]}" -gt 0 ] || [ "$nm_reload_failed" -ne 0 ]; then
@@ -371,17 +591,29 @@ run_uninstall() {
 NM_MARKER="# Managed by dns; do not edit manually."
 NM_DIR="${ROOT}/run/NetworkManager/conf.d"
 NM_DROPIN="${NM_DIR}/${NM_DROPIN_NAME}"
+LEGACY_NM_DROPIN="${NM_DIR}/${LEGACY_NM_DROPIN_NAME}"
 OLD_NM_DIR="${ROOT}/etc/NetworkManager/conf.d"
-OLD_NM_DROPIN="${OLD_NM_DIR}/${NM_DROPIN_NAME}"
+OLD_NM_DROPIN="${OLD_NM_DIR}/${LEGACY_NM_DROPIN_NAME}"
 RESOLV_CONF="${ROOT}/etc/resolv.conf"
 LOCK_FILE="${ROOT}/run/${LOCK_NAME}"
+# Dedicated root-owned runtime directory (mode 0700): the system lock is an
+# flock on this directory and the transaction journal lives inside it, so no
+# other local user can flock the lock or plant a journal symlink. Locking
+# /run itself would let any local user block dns by flocking /run.
+RUNTIME_DIR="${ROOT}/run/dnsctl"
+JOURNAL_FILE="${RUNTIME_DIR}/${JOURNAL_NAME}"
 RESOLVED_STATE="${ROOT}/run/${RESOLVED_STATE_NAME}"
-TEST_DOMAIN="${DNS_TEST_DOMAIN:-example.com}"
-DNS_VERSION="v1.0.1"
+# Only a syntactically valid hostname may be forwarded/used as test domain.
+TEST_DOMAIN="example.com"
+if [[ "${DNS_TEST_DOMAIN:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]]; then
+    TEST_DOMAIN="$DNS_TEST_DOMAIN"
+fi
+DNS_VERSION="v1.0.2"
 LOOKUP_TIMEOUT=3
 LAST_LOOKUP_METHOD="indirect"
+LAST_DIRECT_RESULT="skipped"
+LAST_SYSTEM_RESULT="skipped"
 NO_VERIFY=0
-ELEVATE_ENV_VARS=(DNS_TEST_DOMAIN DNS_CONFIG_DIR XDG_CONFIG_HOME DNS_ROOT)
 
 # Distinct exit codes per error category.
 EXIT_USAGE=1
@@ -414,6 +646,13 @@ CFG_SERVERS=""
 declare -A PROFILES=()
 TMP_FILE=""
 ROLLBACK_ARMED=0
+TX_STATE="idle"
+CONFIG_LOCK_HELD=0
+MANIFEST_FILE=""
+MANIFEST_BIN_FILE=""
+MANIFEST_COMPLETION_FILE=""
+MANIFEST_CONFIG_DIR=""
+MANIFEST_CONFIG_FILE=""
 PREV_ACTIVE=0
 PREV_SERVERS=""
 PREV_MGRS=()
@@ -422,6 +661,14 @@ PREV_RES_STATE_BODY=""
 SWITCH_TARGET_REMOVED=()
 ROLLBACK_FAILED_HINTS=()
 RESTORED_MGRS_SUMMARY=""
+# Fixed transaction backend: set once when a transaction starts and never
+# mutated by removal/snapshot loops, so rollback always knows its target.
+TX_BACKEND=""
+# Snapshot managers whose prior servers are unknown/unparseable (dns off
+# escape hatch): removed with a warning, never claimed as restored.
+UNRESTORABLE_MGRS=()
+ROLLBACK_PARTIAL=0
+UNRESTORABLE_LOST_SUMMARY=""
 
 cleanup_tmp() {
     if [ -n "$TMP_FILE" ]; then
@@ -432,9 +679,92 @@ cleanup_tmp() {
 
 init_user_paths() {
     resolve_invoker_home
-    BIN_DIR="${DNS_BIN_DIR:-${INVOKER_HOME}/.local/bin}"
-    CONFIG_DIR="${DNS_CONFIG_DIR:-${XDG_CONFIG_HOME:-${INVOKER_HOME}/.config}/dns}"
+    # Path overrides are honored for the unprivileged user (and in test mode).
+    # As root outside test mode, DNS_BIN_DIR is ignored entirely and config
+    # overrides are accepted only when they stay inside the invoker's Home,
+    # so a controlled environment cannot aim privileged writes elsewhere.
+    BIN_DIR="${INVOKER_HOME}/.local/bin"
+    CONFIG_DIR="${INVOKER_HOME}/.config/dns"
+    if [ "$TEST_MODE" -eq 1 ] || [ "$(id -u)" -ne 0 ]; then
+        [ -n "${DNS_BIN_DIR:-}" ] && is_safe_abs_path "$DNS_BIN_DIR" && BIN_DIR="$DNS_BIN_DIR"
+        if [ -n "${DNS_CONFIG_DIR:-}" ] && is_safe_abs_path "$DNS_CONFIG_DIR"; then
+            CONFIG_DIR="$DNS_CONFIG_DIR"
+        elif [ -n "${XDG_CONFIG_HOME:-}" ] && is_safe_abs_path "$XDG_CONFIG_HOME"; then
+            CONFIG_DIR="${XDG_CONFIG_HOME}/dns"
+        fi
+    else
+        local candidate=""
+        if [ -n "${DNS_CONFIG_DIR:-}" ] && is_safe_abs_path "$DNS_CONFIG_DIR"; then
+            candidate="$DNS_CONFIG_DIR"
+        elif [ -n "${XDG_CONFIG_HOME:-}" ] && is_safe_abs_path "$XDG_CONFIG_HOME"; then
+            candidate="${XDG_CONFIG_HOME}/dns"
+        fi
+        if [ -n "$candidate" ] && [ -n "$INVOKER_HOME" ] && path_under "$candidate" "$INVOKER_HOME"; then
+            CONFIG_DIR="$candidate"
+        fi
+    fi
     CONFIG_FILE="${CONFIG_DIR}/config"
+}
+
+# Locate and load the install manifest written by the installer. The manifest
+# is anchored under the invoker's Home so a plain `dns uninstall` finds custom
+# install locations even when the install-time environment is gone.
+load_install_manifest() {
+    MANIFEST_FILE=""
+    MANIFEST_BIN_FILE=""
+    MANIFEST_COMPLETION_FILE=""
+    MANIFEST_CONFIG_DIR=""
+    MANIFEST_CONFIG_FILE=""
+    local candidate=""
+    for candidate in "${DNS_MANIFEST_FILE:-}" \
+                     "${INVOKER_HOME}/.local/share/dns/install-manifest" \
+                     "${CONFIG_DIR}/install-manifest"; do
+        [ -n "$candidate" ] || continue
+        if [ "$TEST_MODE" -eq 0 ] && [ "$(id -u)" -eq 0 ] && [ -n "$INVOKER_HOME" ] \
+            && ! path_under "$candidate" "$INVOKER_HOME"; then
+            continue
+        fi
+        if [ -f "$candidate" ] && [ ! -L "$candidate" ] \
+            && [ "$(shared_read_kv "$candidate" "MANAGED_BY" || true)" = "dnsctl" ]; then
+            MANIFEST_FILE="$candidate"
+            break
+        fi
+    done
+    [ -n "$MANIFEST_FILE" ] || return 0
+    # The manifest is user-writable, so outside test mode its paths are only
+    # honored inside the invoker's Home: a tampered manifest must not become
+    # a root file-deletion primitive during uninstall. A path that textually
+    # sits under Home but resolves outside it (".." or a symlinked component)
+    # is never honored, not even in test mode; the test harness's custom
+    # locations outside Home are honored only when they make no such claim.
+    manifest_path_ok() {
+        local p="$1"
+        is_safe_abs_path "$p" || return 1
+        if path_under "$p" "$INVOKER_HOME"; then
+            return 0
+        fi
+        case "$p" in
+            "$INVOKER_HOME"|"$INVOKER_HOME"/*) return 1 ;;
+        esac
+        [ "$TEST_MODE" -eq 1 ]
+    }
+    local v=""
+    v="$(shared_read_kv "$MANIFEST_FILE" "BIN_FILE" || true)"
+    if manifest_path_ok "$v"; then
+        MANIFEST_BIN_FILE="$v"
+    fi
+    v="$(shared_read_kv "$MANIFEST_FILE" "COMPLETION_FILE" || true)"
+    if manifest_path_ok "$v"; then
+        MANIFEST_COMPLETION_FILE="$v"
+    fi
+    v="$(shared_read_kv "$MANIFEST_FILE" "CONFIG_DIR" || true)"
+    if manifest_path_ok "$v"; then
+        MANIFEST_CONFIG_DIR="$v"
+    fi
+    v="$(shared_read_kv "$MANIFEST_FILE" "CONFIG_FILE" || true)"
+    if manifest_path_ok "$v"; then
+        MANIFEST_CONFIG_FILE="$v"
+    fi
 }
 
 # Return manual recovery command for a DNS manager.
@@ -442,7 +772,7 @@ backend_recovery_hint() {
     local mgr="$1" iface="${2:-}"
     case "$mgr" in
         openresolv) printf 'sudo resolvconf -d %s' "$RESOLVCONF_IFACE" ;;
-        NetworkManager) printf 'sudo rm -f %s && sudo nmcli general reload conf' "$NM_DROPIN" ;;
+        NetworkManager) printf 'sudo rm -f %s %s && sudo nmcli general reload conf' "$NM_DROPIN" "$LEGACY_NM_DROPIN" ;;
         systemd-resolved)
             [ -z "$iface" ] && iface="$(shared_read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
             printf 'sudo resolvectl revert %s && sudo rm -f %s' "${iface:-<iface>}" "$RESOLVED_STATE" ;;
@@ -451,19 +781,25 @@ backend_recovery_hint() {
 
 # Print all supported DNS managers that currently have an active override.
 list_active_backends() {
-    if openresolv_iface_active "$RESOLVCONF_IFACE"; then
+    if openresolv_any_active; then
         printf 'openresolv\n'
     fi
-    if shared_path_present "$NM_DROPIN" || is_managed_nm_dropin "$OLD_NM_DROPIN"; then
+    if is_managed_nm_dropin "$NM_DROPIN" || is_managed_nm_dropin "$LEGACY_NM_DROPIN" || is_managed_nm_dropin "$OLD_NM_DROPIN"; then
         printf 'NetworkManager\n'
     fi
-    if shared_path_present "$RESOLVED_STATE"; then
+    if is_managed_resolved_state "$RESOLVED_STATE"; then
         printf 'systemd-resolved\n'
     fi
 }
 
 # Restore prior DNS state if interrupted mid-change, reporting honestly.
 on_signal() {
+    # Signals during rollback are deferred: interrupting a rollback halfway
+    # and reporting "nothing changed" would be a lie.
+    if [ "$TX_STATE" = "rolling-back" ]; then
+        log_warn "Signal received during rollback; finishing rollback first."
+        return 0
+    fi
     trap '' INT TERM HUP
     if [ "$ROLLBACK_ARMED" -eq 0 ]; then
         cleanup_tmp
@@ -471,16 +807,22 @@ on_signal() {
         exit "$EXIT_SIGNAL"
     fi
     ROLLBACK_ARMED=0
+    TX_STATE="rolling-back"
     if rollback; then
+        TX_STATE="idle"
+        clear_journal
         cleanup_tmp
-        if [ -n "$RESTORED_MGRS_SUMMARY" ]; then
+        if [ "$ROLLBACK_PARTIAL" -eq 1 ]; then
+            log_fail "Interrupted by signal; previous DNS partially restored (${RESTORED_MGRS_SUMMARY:-none}); unrestorable override(s) could not be restored: $UNRESTORABLE_LOST_SUMMARY."
+        elif [ -n "$RESTORED_MGRS_SUMMARY" ]; then
             log_fail "Interrupted by signal; previous DNS restored ($RESTORED_MGRS_SUMMARY)."
         else
             log_fail "Interrupted by signal; previous DNS restored."
         fi
     else
+        TX_STATE="idle"
         cleanup_tmp
-        log_fail "Interrupted by signal; failed to restore previous DNS."
+        log_fail "Interrupted by signal; failed to restore previous DNS. Journal kept at $JOURNAL_FILE; run 'dns recover'."
         local hint
         if [ "${#ROLLBACK_FAILED_HINTS[@]}" -gt 0 ]; then
             printf '[INFO] Manual recovery commands:\n' >&2
@@ -559,11 +901,15 @@ write_atomic() {
     dir="$(dirname "$target")"
     mkdir -p "$dir" || return 1
     TMP_FILE="$(mktemp "${target}.XXXXXX")" || return 1
-    printf '%s\n' "$content" > "$TMP_FILE"
-    chmod 0644 "$TMP_FILE"
-    [ -z "$ROOT" ] && [ "$(id -u)" -eq 0 ] && chown 0:0 "$TMP_FILE"
-    mv -f "$TMP_FILE" "$target"
+    printf '%s\n' "$content" > "$TMP_FILE" || return 1
+    chmod 0644 "$TMP_FILE" || return 1
+    if [ -z "$ROOT" ] && [ "$(id -u)" -eq 0 ]; then
+        chown 0:0 "$TMP_FILE" || return 1
+    fi
+    fsync_path "$TMP_FILE"
+    mv -f "$TMP_FILE" "$target" || return 1
     TMP_FILE=""
+    fsync_path "$dir"
 }
 
 # Write per-user Home config atomically; refuse symlinks and preserve caller ownership.
@@ -571,6 +917,27 @@ write_user_config() {
     local content="$1"
     if [ -L "$CONFIG_DIR" ] || [ -L "$CONFIG_FILE" ]; then
         return 1
+    fi
+    # Refuse symlinked path components below the invoker's Home as well, so a
+    # planted symlink cannot redirect a root write outside the config tree.
+    # The textual prefix decides whether to walk: a symlinked component makes
+    # the canonical path escape Home, which must refuse, not skip the check.
+    local cfg_under_home=0
+    if [ -n "$INVOKER_HOME" ] && [ "$CONFIG_DIR" != "$INVOKER_HOME" ]; then
+        case "$CONFIG_DIR" in
+            "$INVOKER_HOME"/*) cfg_under_home=1 ;;
+        esac
+    fi
+    if [ "$cfg_under_home" -eq 1 ]; then
+        local rel="${CONFIG_DIR#"$INVOKER_HOME"/}" part="" acc="$INVOKER_HOME"
+        local old_ifs="$IFS"
+        IFS=/ read -ra _cfg_parts <<< "$rel"
+        IFS="$old_ifs"
+        for part in "${_cfg_parts[@]}"; do
+            [ -n "$part" ] || continue
+            acc="${acc}/${part}"
+            [ -L "$acc" ] && return 1
+        done
     fi
     if [ ! -d "$CONFIG_DIR" ]; then
         mkdir -p "$CONFIG_DIR" || return 1
@@ -580,13 +947,15 @@ write_user_config() {
         fi
     fi
     TMP_FILE="$(mktemp "${CONFIG_FILE}.XXXXXX")" || return 1
-    printf '%s\n' "$content" > "$TMP_FILE"
+    printf '%s\n' "$content" > "$TMP_FILE" || return 1
     chmod 0600 "$TMP_FILE" || return 1
     if [ "$(id -u)" -eq 0 ] && [ -n "$INVOKER_UID" ] && [ -n "$INVOKER_GID" ]; then
         chown "${INVOKER_UID}:${INVOKER_GID}" "$TMP_FILE" || return 1
     fi
-    mv -f "$TMP_FILE" "$CONFIG_FILE"
+    fsync_path "$TMP_FILE"
+    mv -f "$TMP_FILE" "$CONFIG_FILE" || return 1
     TMP_FILE=""
+    fsync_path "$CONFIG_DIR"
 }
 
 is_valid_profile_name() {
@@ -682,9 +1051,9 @@ resolved_capture_link_state() {
     R_PREV_DNS=""
     R_PREV_DOMAINS=""
     R_PREV_DEFAULT_ROUTE=""
-    if dns_out="$(resolvectl dns "$iface" 2>/dev/null)" \
-        && dom_out="$(resolvectl domain "$iface" 2>/dev/null)" \
-        && dr_out="$(resolvectl default-route "$iface" 2>/dev/null)"; then
+    if dns_out="$(exec 8>&- 9>&-; resolvectl dns "$iface" 2>/dev/null)" \
+        && dom_out="$(exec 8>&- 9>&-; resolvectl domain "$iface" 2>/dev/null)" \
+        && dr_out="$(exec 8>&- 9>&-; resolvectl default-route "$iface" 2>/dev/null)"; then
         R_PREV_DNS="$(_resolved_parse_value "$dns_out")"
         R_PREV_DOMAINS="$(_resolved_parse_value "$dom_out")"
         R_PREV_DEFAULT_ROUTE="$(_resolved_parse_value "$dr_out")"
@@ -726,11 +1095,11 @@ detect_backend() {
         BACKEND="openresolv"
         return 0
     fi
-    if command -v nmcli >/dev/null 2>&1 && [ "$(nmcli -t -f RUNNING general 2>/dev/null || true)" = "running" ]; then
+    if command -v nmcli >/dev/null 2>&1 && [ "$(exec 8>&- 9>&-; nmcli -t -f RUNNING general 2>/dev/null || true)" = "running" ]; then
         BACKEND="NetworkManager"
         return 0
     fi
-    if command -v resolvectl >/dev/null 2>&1 && resolvectl status >/dev/null 2>&1; then
+    if command -v resolvectl 8>&- 9>&- >/dev/null 2>&1 && resolvectl status >/dev/null 2>&1; then
         BACKEND="systemd-resolved"
         return 0
     fi
@@ -740,8 +1109,8 @@ detect_backend() {
 resolved_default_iface() {
     local iface=""
     if command -v ip >/dev/null 2>&1; then
-        iface="$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-        [ -z "$iface" ] && iface="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+        iface="$(exec 8>&- 9>&-; ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+        [ -z "$iface" ] && iface="$(exec 8>&- 9>&-; ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
     fi
     printf '%s' "$iface"
 }
@@ -749,65 +1118,99 @@ resolved_default_iface() {
 _backend_openresolv() {
     local op="$1"; shift
     case "$op" in
-        status) openresolv_iface_active "$RESOLVCONF_IFACE" ;;
+        status) openresolv_any_active ;;
         servers)
-            local out=""
-            out="$(resolvconf -l "$RESOLVCONF_IFACE" 2>/dev/null || true)"
-            if [ -z "$out" ] && [ -r "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ]; then
-                out="$(cat "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" 2>/dev/null || true)"
+            local out="" iface="$RESOLVCONF_IFACE"
+            openresolv_iface_active "$iface" || iface="$LEGACY_RESOLVCONF_IFACE"
+            out="$(exec 8>&- 9>&-; resolvconf -l "$iface" 2>/dev/null || true)"
+            if [ -z "$out" ] && [ -r "${ROOT}/run/resolvconf/interfaces/${iface}" ]; then
+                out="$(cat "${ROOT}/run/resolvconf/interfaces/${iface}" 2>/dev/null || true)"
             fi
             printf '%s\n' "$out" | parse_nameservers ;;
         override_path) printf '%s' "${ROOT}/run/resolvconf/interfaces/${RESOLVCONF_IFACE}" ;;
-        apply) printf 'nameserver %s\n' "$@" | resolvconf -m 0 -x -a "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
-        remove) ! openresolv_iface_active "$RESOLVCONF_IFACE" || resolvconf -d "$RESOLVCONF_IFACE" >/dev/null 2>&1 ;;
-        verify_lookup) timeout 1 getent hosts "$1" >/dev/null 2>&1 ;;
+        apply)
+            printf 'nameserver %s\n' "$@" | resolvconf -m 0 -x -a "$RESOLVCONF_IFACE" 8>&- 9>&- >/dev/null 2>&1 || return 1
+            # Migrate: drop the legacy interface once the new one is live.
+            if openresolv_iface_active "$LEGACY_RESOLVCONF_IFACE"; then
+                resolvconf -d "$LEGACY_RESOLVCONF_IFACE" 8>&- 9>&- >/dev/null 2>&1 || return 1
+            fi ;;
+        remove)
+            local rc=0 iface
+            for iface in "$RESOLVCONF_IFACE" "$LEGACY_RESOLVCONF_IFACE"; do
+                if openresolv_iface_active "$iface"; then
+                    resolvconf -d "$iface" 8>&- 9>&- >/dev/null 2>&1 || rc=1
+                fi
+            done
+            [ "$rc" -eq 0 ] ;;
+        verify_lookup) timeout 1 getent hosts "$1" 8>&- 9>&- >/dev/null 2>&1 ;;
     esac
 }
 
 _backend_nm() {
     local op="$1"; shift
     case "$op" in
-        status) [ -f "$NM_DROPIN" ] || is_managed_nm_dropin "$OLD_NM_DROPIN" ;;
+        status) is_managed_nm_dropin "$NM_DROPIN" || is_managed_nm_dropin "$LEGACY_NM_DROPIN" || is_managed_nm_dropin "$OLD_NM_DROPIN" ;;
         servers)
-            local val=""
-            if [ -f "$NM_DROPIN" ]; then
-                val="$(shared_read_kv "$NM_DROPIN" "servers" || true)"
-            elif is_managed_nm_dropin "$OLD_NM_DROPIN"; then
-                val="$(shared_read_kv "$OLD_NM_DROPIN" "servers" || true)"
-            fi
+            local val="" f
+            for f in "$NM_DROPIN" "$LEGACY_NM_DROPIN" "$OLD_NM_DROPIN"; do
+                if is_managed_nm_dropin "$f"; then
+                    val="$(shared_read_kv "$f" "servers" || true)"
+                    [ -n "$val" ] && break
+                fi
+            done
             [ -n "$val" ] && printf '%s' "${val//,/ }" ;;
         override_path) printf '%s' "$NM_DROPIN" ;;
         apply)
+            # Never overwrite or fight an unmanaged drop-in at either name.
+            local f
+            for f in "$NM_DROPIN" "$LEGACY_NM_DROPIN"; do
+                if shared_path_present "$f" && ! is_managed_nm_dropin "$f"; then
+                    log_fail "Refusing to overwrite unmanaged NetworkManager drop-in: $f"
+                    return 1
+                fi
+            done
             local IFS=,
             local csv="$*"
             local OLD_NM_REMOVED=0
             cleanup_old_etc_nm_dropin 0 || return 1
             write_atomic "$NM_DROPIN" "$(printf '%s\n[global-dns-domain-*]\nservers=%s\n' "$NM_MARKER" "$csv")" || return 1
-            nmcli general reload conf >/dev/null 2>&1 ;;
-        remove)
-            local need_reload=0 OLD_NM_REMOVED=0
-            if [ -f "$NM_DROPIN" ]; then
-                rm -f "$NM_DROPIN"
-                need_reload=1
+            # Migrate: remove the managed legacy drop-in once the new one exists.
+            if is_managed_nm_dropin "$LEGACY_NM_DROPIN"; then
+                rm -f "$LEGACY_NM_DROPIN" || return 1
             fi
+            nmcli general reload conf 8>&- 9>&- >/dev/null 2>&1 ;;
+        remove)
+            local need_reload=0 OLD_NM_REMOVED=0 f
+            for f in "$NM_DROPIN" "$LEGACY_NM_DROPIN"; do
+                if is_managed_nm_dropin "$f"; then
+                    rm -f "$f" || return 1
+                    need_reload=1
+                elif shared_path_present "$f"; then
+                    log_warn "Unmanaged file left untouched: $f (not created by dns)"
+                fi
+            done
             if shared_path_present "$OLD_NM_DROPIN"; then
                 cleanup_old_etc_nm_dropin 0 || return 1
                 [ "$OLD_NM_REMOVED" -eq 1 ] && need_reload=1
             fi
             if [ "$need_reload" -eq 1 ]; then
-                nmcli general reload conf >/dev/null 2>&1 || return 1
+                nmcli general reload conf 8>&- 9>&- >/dev/null 2>&1 || return 1
             fi ;;
-        verify_lookup) timeout 3 getent hosts "$1" >/dev/null 2>&1 ;;
+        verify_lookup) timeout 3 getent hosts "$1" 8>&- 9>&- >/dev/null 2>&1 ;;
     esac
 }
 
 _backend_resolved() {
     local op="$1"; shift
     case "$op" in
-        status) [ -f "$RESOLVED_STATE" ] ;;
+        status) is_managed_resolved_state "$RESOLVED_STATE" ;;
         servers) shared_read_kv "$RESOLVED_STATE" "SERVERS" || true ;;
         override_path) printf '%s' "$RESOLVED_STATE" ;;
         apply)
+            if shared_path_present "$RESOLVED_STATE" && ! is_managed_resolved_state "$RESOLVED_STATE"; then
+                log_fail "Refusing to overwrite unmanaged state file: $RESOLVED_STATE"
+                return 1
+            fi
             local prev_iface="" cur_iface=""
             local R_CAPTURED=0 R_PREV_DNS="" R_PREV_DOMAINS="" R_PREV_DEFAULT_ROUTE=""
             prev_iface="$(shared_read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
@@ -820,7 +1223,8 @@ _backend_resolved() {
                 p_dns="$(shared_read_kv "$RESOLVED_STATE" "PREV_DNS" || true)"
                 p_dom="$(shared_read_kv "$RESOLVED_STATE" "PREV_DOMAINS" || true)"
                 p_dr="$(shared_read_kv "$RESOLVED_STATE" "PREV_DEFAULT_ROUTE" || true)"
-                resolved_restore_link_state "$prev_iface" "$p_cap" "$p_dns" "$p_dom" "$p_dr" || true
+                resolved_restore_link_state "$prev_iface" "$p_cap" "$p_dns" "$p_dom" "$p_dr" || return 1
+                prev_iface=""
             fi
             if [ -f "$RESOLVED_STATE" ] && [ "$prev_iface" = "$cur_iface" ]; then
                 # Preserve original pre-dns snapshot across active updates on the same link
@@ -830,22 +1234,30 @@ _backend_resolved() {
                 R_PREV_DEFAULT_ROUTE="$(shared_read_kv "$RESOLVED_STATE" "PREV_DEFAULT_ROUTE" || true)"
             else
                 resolved_capture_link_state "$cur_iface"
+                # Unknown prior state must abort before mutation, never be destroyed.
+                if [ "$R_CAPTURED" != "1" ]; then
+                    log_fail "Could not capture prior systemd-resolved settings for '$cur_iface'; refusing to change DNS."
+                    return 1
+                fi
             fi
-            if ! resolvectl dns "$cur_iface" "$@" >/dev/null 2>&1 \
-                || ! resolvectl domain "$cur_iface" "~." >/dev/null 2>&1 \
-                || ! resolvectl default-route "$cur_iface" yes >/dev/null 2>&1; then
-                resolved_restore_link_state "$cur_iface" "$R_CAPTURED" "$R_PREV_DNS" "$R_PREV_DOMAINS" "$R_PREV_DEFAULT_ROUTE" || true
-                return 1
-            fi
+            # Write-ahead: state file (with prior snapshot) lands BEFORE the
+            # link changes, so a process crash/kill never leaves an unrecognized override.
             local state_body
-            state_body="$(printf 'INTERFACE=%s\nSERVERS=%s\nPREV_CAPTURED=%s\nPREV_DNS=%s\nPREV_DOMAINS=%s\nPREV_DEFAULT_ROUTE=%s\n' \
+            state_body="$(printf 'MANAGED_BY=dnsctl\nINTERFACE=%s\nSERVERS=%s\nPREV_CAPTURED=%s\nPREV_DNS=%s\nPREV_DOMAINS=%s\nPREV_DEFAULT_ROUTE=%s\n' \
                 "$cur_iface" "$*" "$R_CAPTURED" "$R_PREV_DNS" "$R_PREV_DOMAINS" "$R_PREV_DEFAULT_ROUTE")"
-            if ! write_atomic "$RESOLVED_STATE" "$state_body"; then
-                [ -f "$RESOLVED_STATE" ] || resolved_restore_link_state "$cur_iface" "$R_CAPTURED" "$R_PREV_DNS" "$R_PREV_DOMAINS" "$R_PREV_DEFAULT_ROUTE" || true
+            write_atomic "$RESOLVED_STATE" "$state_body" || return 1
+            if ! resolvectl dns "$cur_iface" "$@" 8>&- 9>&- >/dev/null 2>&1 \
+                || ! resolvectl domain "$cur_iface" "~." 8>&- 9>&- >/dev/null 2>&1 \
+                || ! resolvectl default-route "$cur_iface" yes 8>&- 9>&- >/dev/null 2>&1; then
+                resolved_restore_link_state "$cur_iface" "$R_CAPTURED" "$R_PREV_DNS" "$R_PREV_DOMAINS" "$R_PREV_DEFAULT_ROUTE" || true
                 return 1
             fi ;;
         remove)
-            if [ -f "$RESOLVED_STATE" ]; then
+            if shared_path_present "$RESOLVED_STATE"; then
+                if ! is_managed_resolved_state "$RESOLVED_STATE"; then
+                    log_warn "Unmanaged file left untouched: $RESOLVED_STATE (not created by dns)"
+                    return 1
+                fi
                 local iface="" p_cap p_dns p_dom p_dr
                 iface="$(shared_read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
                 p_cap="$(shared_read_kv "$RESOLVED_STATE" "PREV_CAPTURED" || echo 0)"
@@ -857,20 +1269,24 @@ _backend_resolved() {
                         return 1
                     fi
                 fi
-                rm -f "$RESOLVED_STATE"
+                rm -f "$RESOLVED_STATE" || return 1
             fi ;;
         verify_lookup)
             if [ -z "$ROOT" ] && command -v resolvectl >/dev/null 2>&1; then
-                timeout 3 resolvectl query "$1" >/dev/null 2>&1
+                timeout 3 resolvectl query "$1" 8>&- 9>&- >/dev/null 2>&1
             else
-                timeout 3 getent hosts "$1" >/dev/null 2>&1
+                timeout 3 getent hosts "$1" 8>&- 9>&- >/dev/null 2>&1
             fi ;;
     esac
 }
 
-# Single seam for all DNS manager operations.
-backend_op() {
-    case "$BACKEND" in
+# Single seam for all DNS manager operations. backend_op_for takes the
+# manager explicitly so transaction code never has to mutate the global
+# BACKEND (a signal handler reading a temporarily reassigned BACKEND was
+# the root cause of corrupted rollback during override removal).
+backend_op_for() {
+    local mgr="$1"; shift
+    case "$mgr" in
         openresolv) _backend_openresolv "$@" ;;
         NetworkManager) _backend_nm "$@" ;;
         systemd-resolved) _backend_resolved "$@" ;;
@@ -878,10 +1294,22 @@ backend_op() {
     esac
 }
 
+backend_op() {
+    backend_op_for "$BACKEND" "$@"
+}
+
+is_unrestorable_mgr() {
+    local m
+    for m in "${UNRESTORABLE_MGRS[@]}"; do
+        [ "$m" = "$1" ] && return 0
+    done
+    return 1
+}
+
 # Query one DNS server via dig and accept only NOERROR with at least one answer record.
 dig_server_ok() {
     local srv="$1" out=""
-    out="$(timeout "$LOOKUP_TIMEOUT" dig +time="$LOOKUP_TIMEOUT" +tries=1 +nocmd +noall +comments +answer "@${srv}" "$TEST_DOMAIN" 2>/dev/null)" || return 1
+    out="$(exec 8>&- 9>&-; timeout "$LOOKUP_TIMEOUT" dig +time="$LOOKUP_TIMEOUT" +tries=1 +nocmd +noall +comments +answer "@${srv}" "$TEST_DOMAIN" 2>/dev/null)" || return 1
     [[ "$out" =~ status:[[:space:]]*NOERROR(,|[[:space:]]|$) ]] || return 1
     if [[ "$out" =~ ANSWER:[[:space:]]*0([^0-9]|$) ]]; then
         return 1
@@ -889,33 +1317,93 @@ dig_server_ok() {
     printf '%s\n' "$out" | grep -qEv '^(;|[[:space:]]*$)'
 }
 
-# Retry lookup up to <attempts> times with progressive backoff (0.2s, 0.5s).
-# Uses dig directly against configured servers when available; otherwise falls back to system lookup.
+# Effective system nameservers as the OS resolver sees them (stub-filtered).
+live_system_servers() {
+    local active=""
+    if [ -r "$RESOLV_CONF" ]; then
+        active="$(filter_stub_servers "$(parse_nameservers < "$RESOLV_CONF")")"
+    fi
+    if [ -z "$active" ] && is_managed_resolved_state "$RESOLVED_STATE"; then
+        local iface="" r_dns=""
+        iface="$(shared_read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
+        if [ -n "$iface" ] && command -v resolvectl >/dev/null 2>&1 \
+            && r_dns="$(exec 8>&- 9>&-; resolvectl dns "$iface" 2>/dev/null)"; then
+            active="$(filter_stub_servers "$(_resolved_parse_value "$r_dns")")"
+        fi
+    fi
+    printf '%s' "$active"
+}
+
+# Layer 1: do the selected servers themselves answer? (direct dig probe)
+direct_servers_ok() {
+    local srv
+    for srv in "$@"; do
+        dig_server_ok "$srv" && return 0
+    done
+    return 1
+}
+
+# Layer 2: does the operating system actually resolve through the new setup?
+# Requires a successful system lookup AND, when the live server list is
+# readable, at least one expected server present in it. A direct dig success
+# alone never proves the backend applied the change.
+system_lookup_ok() {
+    local -a expected=("$@")
+    if [ "$BACKEND" = "systemd-resolved" ] && [ -z "$ROOT" ] && command -v resolvectl >/dev/null 2>&1; then
+        timeout "$LOOKUP_TIMEOUT" resolvectl query "$TEST_DOMAIN" 8>&- 9>&- >/dev/null 2>&1 || return 1
+    else
+        timeout "$LOOKUP_TIMEOUT" getent hosts "$TEST_DOMAIN" 8>&- 9>&- >/dev/null 2>&1 || return 1
+    fi
+    if [ "${#expected[@]}" -gt 0 ]; then
+        local live="" e l found=0
+        live="$(live_system_servers)"
+        if [ -n "$live" ]; then
+            for e in "${expected[@]}"; do
+                for l in $live; do
+                    [ "$e" = "$l" ] && found=1
+                done
+            done
+            [ "$found" -eq 1 ] || return 1
+        fi
+    fi
+    return 0
+}
+
+# Retry verification up to <attempts> times with progressive backoff.
+# Both layers must pass; the direct layer is skipped (reported, not faked)
+# when dig is unavailable. Sets LAST_DIRECT_RESULT / LAST_SYSTEM_RESULT.
 check_lookup() {
     local max_attempts="${1:-3}"; shift
     local -a servers=("$@")
-    local attempt srv use_dig=0
+    local attempt have_dig=0
+    LAST_DIRECT_RESULT="skipped"
+    LAST_SYSTEM_RESULT="skipped"
     [ "$NO_VERIFY" -eq 1 ] && return 0
     if [ "${#servers[@]}" -gt 0 ] && command -v dig >/dev/null 2>&1; then
-        use_dig=1
-        LAST_LOOKUP_METHOD="direct"
+        have_dig=1
+        LAST_LOOKUP_METHOD="direct+system"
     else
         LAST_LOOKUP_METHOD="indirect"
     fi
     local -a delays=(0.2 0.5)
     for (( attempt = 1; attempt <= max_attempts; attempt++ )); do
-        if [ "$use_dig" -eq 1 ]; then
-            for srv in "${servers[@]}"; do
-                if dig_server_ok "$srv"; then
-                    return 0
-                fi
-            done
-        elif [ "$BACKEND" = "systemd-resolved" ] && [ -z "$ROOT" ] && command -v resolvectl >/dev/null 2>&1; then
-            timeout "$LOOKUP_TIMEOUT" resolvectl query "$TEST_DOMAIN" >/dev/null 2>&1 && return 0
-        else
-            timeout "$LOOKUP_TIMEOUT" getent hosts "$TEST_DOMAIN" >/dev/null 2>&1 && return 0
+        local direct_ok=1 system_ok=0
+        if [ "$have_dig" -eq 1 ]; then
+            if direct_servers_ok "${servers[@]}"; then
+                LAST_DIRECT_RESULT="ok"
+            else
+                LAST_DIRECT_RESULT="failed"
+                direct_ok=0
+            fi
         fi
-        [ "$attempt" -lt "$max_attempts" ] && sleep "${delays[$((attempt - 1))]}"
+        if system_lookup_ok "${servers[@]}"; then
+            LAST_SYSTEM_RESULT="ok"
+            system_ok=1
+        else
+            LAST_SYSTEM_RESULT="failed"
+        fi
+        [ "$direct_ok" -eq 1 ] && [ "$system_ok" -eq 1 ] && return 0
+        [ "$attempt" -lt "$max_attempts" ] && sleep "${delays[$((attempt - 1))]}" 8>&- 9>&-
     done
     return 1
 }
@@ -933,193 +1421,559 @@ print_rollback_failure_hints() {
     fi
 }
 
+# Write-ahead transaction journal: prior state is recorded BEFORE any mutation,
+# so a process crash/kill leaves a recoverable record instead of unknown state.
+# The journal lives in /run (tmpfs) and does not survive a reboot; the
+# ephemeral NetworkManager/systemd-resolved overrides vanish then too.
+write_journal() {
+    local state="$1" target_servers="$2" body="" i=0
+    # BACKEND in the journal is the fixed transaction backend, never a
+    # temporarily reassigned loop variable. SNAPSHOT_MGRS records every
+    # manager in the snapshot (even with empty/unparseable servers) and
+    # UNRESTORABLE marks entries rollback must never claim to restore.
+    # SWITCH_REMOVED records removal INTENT: it is written before each
+    # remove call, so an interrupted removal is always recoverable.
+    body="$(printf 'MANAGED_BY=dnsctl\nSTATE=%s\nBACKEND=%s\nTARGET_SERVERS=%s\nPREV_ACTIVE=%s\nPREV_SERVERS=%s\nSNAPSHOT_MGRS=%s\nUNRESTORABLE=%s\nSWITCH_REMOVED=%s\n' \
+        "$state" "${TX_BACKEND:-$BACKEND}" "$target_servers" "$PREV_ACTIVE" "$PREV_SERVERS" \
+        "${PREV_MGRS[*]}" "${UNRESTORABLE_MGRS[*]}" "${SWITCH_TARGET_REMOVED[*]}")"
+    for (( i = 0; i < ${#PREV_MGRS[@]}; i++ )); do
+        body+="$(printf '\nPREV_MGR_%s=%s' "${PREV_MGRS[$i]}" "${PREV_MGR_SERVERS[$i]}")"
+    done
+    write_atomic "$JOURNAL_FILE" "$body"
+}
+
+# Record removal intent in the journal BEFORE removing a manager override.
+# If the process is interrupted during the remove, rollback/recover still
+# know this manager was being removed and restore it from the snapshot;
+# re-applying identical servers is idempotent if removal never happened.
+record_removal_intent() {
+    local mgr="$1" state="$2" target_servers="${3:-}" m
+    for m in "${SWITCH_TARGET_REMOVED[@]}"; do
+        [ "$m" = "$mgr" ] && return 0
+    done
+    SWITCH_TARGET_REMOVED+=("$mgr")
+    write_journal "$state" "$target_servers"
+}
+
+clear_journal() {
+    rm -f "$JOURNAL_FILE" 2>/dev/null || true
+    fsync_path "$(dirname "$JOURNAL_FILE")"
+}
+
+journal_present() {
+    [ "$(shared_read_kv "$JOURNAL_FILE" "MANAGED_BY" 2>/dev/null || true)" = "dnsctl" ]
+}
+
+# Verify a backend now reports exactly the expected server set (or inactive).
+verify_backend_state() {
+    local mgr="$1" expected="$2" actual=""
+    if [ -z "$expected" ]; then
+        if backend_op_for "$mgr" status; then
+            return 1
+        fi
+        return 0
+    fi
+    actual="$(backend_op_for "$mgr" servers || true)"
+    [ "$(normalize_server_set "$actual")" = "$(normalize_server_set "$expected")" ]
+}
+
 rollback() {
-    local orig_backend="$BACKEND" rb_ok=1 i=0 old_mgr="" old_srvs=""
-    local -a prev_arr=() restored=()
+    local tx_backend="${TX_BACKEND:-$BACKEND}" rb_ok=1 i=0 mgr="" srvs=""
+    TX_STATE="rolling-back"
+    trap '' INT TERM HUP
+    local -a prev_arr=() restored=() lost=()
     ROLLBACK_FAILED_HINTS=()
     RESTORED_MGRS_SUMMARY=""
+    ROLLBACK_PARTIAL=0
+    UNRESTORABLE_LOST_SUMMARY=""
 
-    # 1. Revert/restore target backend override
-    if [ "$PREV_ACTIVE" -eq 1 ] && [ -n "$PREV_SERVERS" ]; then
-        read -ra prev_arr <<< "$PREV_SERVERS"
-        if backend_op apply "${prev_arr[@]}" >/dev/null 2>&1; then
-            restored+=("$orig_backend")
+    # 1. Restore EVERY manager in the snapshot, whether or not its removal
+    #    was recorded. A manager missing from the removed list must never
+    #    be silently skipped: that is how interrupted removals used to
+    #    corrupt state while reporting success.
+    for (( i = 0; i < ${#PREV_MGRS[@]}; i++ )); do
+        mgr="${PREV_MGRS[$i]}"
+        srvs="${PREV_MGR_SERVERS[$i]}"
+        if is_unrestorable_mgr "$mgr"; then
+            # Unknown/unparseable prior state: never apply garbage. If the
+            # override is still present it was not lost; if it is gone,
+            # report the loss honestly as a partial restoration.
+            if backend_op_for "$mgr" status; then
+                restored+=("$mgr")
+            else
+                lost+=("$mgr")
+                ROLLBACK_PARTIAL=1
+            fi
+            continue
+        fi
+        read -ra prev_arr <<< "$srvs"
+        if [ "${#prev_arr[@]}" -eq 0 ] || ! validate_ips "${prev_arr[@]}"; then
+            rb_ok=0
+            ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$mgr")")
+            continue
+        fi
+        # If the override was never actually changed (verified live state
+        # already equals the prior servers), there is nothing to re-apply;
+        # demanding a successful backend call here would keep the journal
+        # and block later commands even though state is intact.
+        # systemd-resolved is excluded: its apply also restores domains and
+        # default-route, which the server list alone cannot verify.
+        if [ "$mgr" != "systemd-resolved" ] && verify_backend_state "$mgr" "$srvs"; then
+            restored+=("$mgr")
+        elif [ "$mgr" = "systemd-resolved" ] && [ -n "$PREV_RES_STATE_BODY" ]; then
+            if write_atomic "$RESOLVED_STATE" "$PREV_RES_STATE_BODY" \
+                && backend_op_for "$mgr" apply "${prev_arr[@]}" >/dev/null 2>&1; then
+                restored+=("$mgr")
+            else
+                rb_ok=0
+                ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$mgr")")
+            fi
+        elif backend_op_for "$mgr" apply "${prev_arr[@]}" >/dev/null 2>&1; then
+            restored+=("$mgr")
         else
             rb_ok=0
-            ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$orig_backend")")
+            ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$mgr")")
         fi
-    elif backend_op status; then
-        if ! backend_op remove >/dev/null 2>&1; then
+    done
+
+    # 2. Transaction target when it is not part of the snapshot: an apply
+    #    that started with no override on the target must leave none; a
+    #    legacy journal without a snapshot restores PREV_SERVERS on it.
+    local tx_in_snapshot=0
+    for mgr in "${PREV_MGRS[@]}"; do
+        [ "$mgr" = "$tx_backend" ] && tx_in_snapshot=1
+    done
+    if [ "$tx_in_snapshot" -eq 0 ]; then
+        if is_unrestorable_mgr "$tx_backend"; then
+            if backend_op_for "$tx_backend" status; then
+                restored+=("$tx_backend")
+            else
+                lost+=("$tx_backend")
+                ROLLBACK_PARTIAL=1
+            fi
+        elif [ "$PREV_ACTIVE" -eq 1 ] && [ -z "$PREV_SERVERS" ]; then
+            # Prior state unknown: removing the override would destroy it.
             rb_ok=0
-            ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$orig_backend")")
+            ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$tx_backend")")
+        elif [ "$PREV_ACTIVE" -eq 1 ] && [ -n "$PREV_SERVERS" ]; then
+            read -ra prev_arr <<< "$PREV_SERVERS"
+            if [ "$tx_backend" != "systemd-resolved" ] \
+                && verify_backend_state "$tx_backend" "$PREV_SERVERS"; then
+                restored+=("$tx_backend")
+            elif backend_op_for "$tx_backend" apply "${prev_arr[@]}" >/dev/null 2>&1; then
+                restored+=("$tx_backend")
+            else
+                rb_ok=0
+                ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$tx_backend")")
+            fi
+        elif backend_op_for "$tx_backend" status; then
+            if ! backend_op_for "$tx_backend" remove >/dev/null 2>&1; then
+                rb_ok=0
+                ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$tx_backend")")
+            fi
         fi
     fi
 
-    # 2. Restore any previous other-manager overrides removed during a manager switch
-    if [ "${#SWITCH_TARGET_REMOVED[@]}" -gt 0 ]; then
-        local rm_mgr=""
-        for rm_mgr in "${SWITCH_TARGET_REMOVED[@]}"; do
-            old_srvs=""
-            for (( i = 0; i < ${#PREV_MGRS[@]}; i++ )); do
-                if [ "${PREV_MGRS[$i]}" = "$rm_mgr" ]; then
-                    old_mgr="$rm_mgr"
-                    old_srvs="${PREV_MGR_SERVERS[$i]}"
-                    break
-                fi
-            done
-            [ -n "$old_mgr" ] || continue
-            BACKEND="$old_mgr"
-            if [ -n "$old_srvs" ]; then
-                read -ra prev_arr <<< "$old_srvs"
-                if [ "$old_mgr" = "systemd-resolved" ] && [ -n "$PREV_RES_STATE_BODY" ]; then
-                    if write_atomic "$RESOLVED_STATE" "$PREV_RES_STATE_BODY" && backend_op apply "${prev_arr[@]}" >/dev/null 2>&1; then
-                        restored+=("$old_mgr")
-                    else
-                        rb_ok=0
-                        ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$old_mgr")")
-                    fi
-                elif backend_op apply "${prev_arr[@]}" >/dev/null 2>&1; then
-                    restored+=("$old_mgr")
-                else
-                    rb_ok=0
-                    ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$old_mgr")")
-                fi
+    # 3. Post-rollback verification of EVERY snapshot manager (and the
+    #    target when outside the snapshot): reported success must match
+    #    the real end state of all of them before the journal is cleared.
+    if [ "$rb_ok" -eq 1 ]; then
+        for (( i = 0; i < ${#PREV_MGRS[@]}; i++ )); do
+            mgr="${PREV_MGRS[$i]}"
+            srvs="${PREV_MGR_SERVERS[$i]}"
+            if is_unrestorable_mgr "$mgr"; then
+                backend_op_for "$mgr" status || ROLLBACK_PARTIAL=1
+                continue
+            fi
+            if ! verify_backend_state "$mgr" "$srvs"; then
+                rb_ok=0
+                ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$mgr")")
             fi
         done
+        if [ "$tx_in_snapshot" -eq 0 ] && ! is_unrestorable_mgr "$tx_backend"; then
+            if [ "$PREV_ACTIVE" -eq 1 ]; then
+                verify_backend_state "$tx_backend" "$PREV_SERVERS" || rb_ok=0
+            else
+                verify_backend_state "$tx_backend" "" || rb_ok=0
+            fi
+            [ "$rb_ok" -eq 0 ] && ROLLBACK_FAILED_HINTS+=("$(backend_recovery_hint "$tx_backend")")
+        fi
     fi
 
-    BACKEND="$orig_backend"
     if [ "${#restored[@]}" -gt 0 ]; then
         RESTORED_MGRS_SUMMARY="$(printf '%s, ' "${restored[@]}")"
         RESTORED_MGRS_SUMMARY="${RESTORED_MGRS_SUMMARY%, }"
     fi
+    if [ "${#lost[@]}" -gt 0 ]; then
+        UNRESTORABLE_LOST_SUMMARY="$(printf '%s, ' "${lost[@]}")"
+        UNRESTORABLE_LOST_SUMMARY="${UNRESTORABLE_LOST_SUMMARY%, }"
+    fi
+    TX_STATE="idle"
+    trap on_signal INT TERM HUP
     [ "$rb_ok" -eq 1 ]
 }
 
+# System lock: flock a read-only fd on the dedicated root-owned runtime
+# directory (/run/dnsctl, mode 0700), which also holds the journal. No lock
+# file is created, so a pre-planted symlink at the legacy $LOCK_FILE path
+# can never redirect a privileged write, and no other local user can flock
+# the directory to block dns (as they could with /run itself).
+ensure_runtime_dir() {
+    local parent owner mode
+    parent="$(dirname "$RUNTIME_DIR")"
+    mkdir -p "$parent" || die "Failed to create runtime directory parent: $parent" "$EXIT_ABORT"
+    if [ -L "$RUNTIME_DIR" ]; then
+        die "Refusing symlinked runtime lock directory: $RUNTIME_DIR" "$EXIT_ABORT"
+    fi
+    if [ ! -d "$RUNTIME_DIR" ]; then
+        if shared_path_present "$RUNTIME_DIR"; then
+            die "Refusing runtime lock path that is not a directory: $RUNTIME_DIR" "$EXIT_ABORT"
+        fi
+        # mkdir is atomic: a pre-planted symlink is never followed, and a
+        # racing creator is re-validated below instead of trusted.
+        if ! (umask 077; mkdir "$RUNTIME_DIR" 2>/dev/null); then
+            if [ -L "$RUNTIME_DIR" ] || [ ! -d "$RUNTIME_DIR" ]; then
+                die "Failed to create runtime lock directory: $RUNTIME_DIR" "$EXIT_ABORT"
+            fi
+        fi
+    fi
+    owner="$(stat -c %u "$RUNTIME_DIR" 2>/dev/null || true)"
+    if [ -n "$owner" ] && [ "$owner" != "$UID" ]; then
+        die "Refusing runtime lock directory $RUNTIME_DIR owned by uid $owner (expected $UID); remove it manually if it is stale." "$EXIT_ABORT"
+    fi
+    mode="$(stat -c %a "$RUNTIME_DIR" 2>/dev/null || true)"
+    if [ "$mode" != "700" ]; then
+        chmod 0700 "$RUNTIME_DIR" || die "Failed to secure runtime lock directory: $RUNTIME_DIR" "$EXIT_ABORT"
+    fi
+}
+
 acquire_lock() {
-    local lock_dir old_umask
-    lock_dir="$(dirname "$LOCK_FILE")"
-    mkdir -p "$lock_dir" || die "Failed to create lock directory: $lock_dir" "$EXIT_ABORT"
-    old_umask="$(umask)"
-    umask 077
-    exec 9>"$LOCK_FILE" || { umask "$old_umask"; die "Failed to open lock file: $LOCK_FILE" "$EXIT_ABORT"; }
-    umask "$old_umask"
-    chmod 0600 "$LOCK_FILE" || die "Failed to secure lock file: $LOCK_FILE" "$EXIT_ABORT"
-    flock -n 9 || die "Another dns command is already running (lock: $LOCK_FILE)." "$EXIT_LOCKED"
+    ensure_runtime_dir
+    exec 9<"$RUNTIME_DIR" || die "Failed to open runtime lock directory: $RUNTIME_DIR" "$EXIT_ABORT"
+    if ! flock -n 9; then
+        if [ -e "$JOURNAL_FILE" ]; then
+            die "Another dns command is already running (lock: $RUNTIME_DIR). An interrupted-transaction journal exists; if a previous dns crashed, wait a few seconds and retry 'dns recover'." "$EXIT_LOCKED"
+        fi
+        die "Another dns command is already running (lock: $RUNTIME_DIR)." "$EXIT_LOCKED"
+    fi
+}
+
+# Per-user config lock: serializes config-only mutations (profiles, inactive
+# set) against each other and against elevated transactions, which take it too.
+acquire_config_lock() {
+    [ "$CONFIG_LOCK_HELD" -eq 1 ] && return 0
+    # Commands that never write config (off/recover/uninstall) must not create
+    # the config directory just to lock it; they lock it only when it exists.
+    if [ "${1:-}" = "if-exists" ] && [ ! -d "$CONFIG_DIR" ]; then
+        return 0
+    fi
+    if [ -L "$CONFIG_DIR" ]; then
+        die "Refusing symlinked config directory: $CONFIG_DIR" "$EXIT_ABORT"
+    fi
+    if [ ! -d "$CONFIG_DIR" ]; then
+        mkdir -p "$CONFIG_DIR" || die "Failed to create config directory: $CONFIG_DIR" "$EXIT_ABORT"
+        chmod 0700 "$CONFIG_DIR" || die "Failed to secure config directory: $CONFIG_DIR" "$EXIT_ABORT"
+        if [ "$(id -u)" -eq 0 ] && [ -n "$INVOKER_UID" ] && [ -n "$INVOKER_GID" ]; then
+            chown "${INVOKER_UID}:${INVOKER_GID}" "$CONFIG_DIR" || true
+        fi
+    fi
+    # Lock a read-only fd on the config directory itself: no lock file is
+    # created, truncated, chmodded, or chowned, so a symlinked
+    # $CONFIG_DIR/.lock can never redirect a privileged write to its target.
+    exec 8<"$CONFIG_DIR" || die "Failed to open config directory for locking: $CONFIG_DIR" "$EXIT_ABORT"
+    flock -n 8 || die "Another dns command is already running (config lock: $CONFIG_DIR)." "$EXIT_LOCKED"
+    CONFIG_LOCK_HELD=1
 }
 
 maybe_elevate() {
     if [ "$(id -u)" -ne 0 ]; then
         command -v sudo >/dev/null 2>&1 || die "Root privileges required and sudo is not installed." "$EXIT_NOSUDO"
-        local var
-        local -a env_args=()
-        for var in "${ELEVATE_ENV_VARS[@]}"; do
-            if [ -n "${!var+x}" ]; then
-                env_args+=("${var}=${!var}")
-            fi
-        done
-        if [ "${#env_args[@]}" -gt 0 ]; then
-            exec sudo -- env "${env_args[@]}" "$0" "$@"
+        [ -f "$SELF_PATH" ] || die "Cannot resolve executable path for elevation: $SELF_PATH" "$EXIT_ABORT"
+        if [ "$TEST_MODE" -eq 0 ]; then
+            log_warn "Re-running user-writable $SELF_PATH with sudo. Never grant this script NOPASSWD sudo access."
         fi
-        exec sudo -- "$0" "$@"
+        # Environment forwarding is an allowlist, and path overrides that aim
+        # privileged operations (DNS_ROOT, DNS_BIN_DIR, DNS_COMPLETION_FILE)
+        # are NEVER forwarded outside explicit test mode. Config location is
+        # forwarded only when it stays inside the invoker's Home (re-validated
+        # again after elevation in init_user_paths).
+        local -a env_args=()
+        if [ "$TEST_MODE" -eq 1 ]; then
+            env_args+=("DNS_TEST_MODE=1")
+            local var
+            for var in DNS_ROOT DNS_BIN_DIR DNS_CONFIG_DIR XDG_CONFIG_HOME DNS_COMPLETION_FILE DNS_MANIFEST_FILE DNS_TEST_DOMAIN; do
+                [ -n "${!var+x}" ] && env_args+=("${var}=${!var}")
+            done
+        else
+            resolve_invoker_home
+            if [ -n "${DNS_CONFIG_DIR:-}" ] && is_safe_abs_path "$DNS_CONFIG_DIR" \
+                && path_under "$DNS_CONFIG_DIR" "$INVOKER_HOME"; then
+                env_args+=("DNS_CONFIG_DIR=$DNS_CONFIG_DIR")
+            elif [ -n "${XDG_CONFIG_HOME:-}" ] && is_safe_abs_path "$XDG_CONFIG_HOME" \
+                && path_under "$XDG_CONFIG_HOME" "$INVOKER_HOME"; then
+                env_args+=("XDG_CONFIG_HOME=$XDG_CONFIG_HOME")
+            fi
+            if [ -n "${DNS_TEST_DOMAIN:-}" ] && [ "$TEST_DOMAIN" = "$DNS_TEST_DOMAIN" ]; then
+                env_args+=("DNS_TEST_DOMAIN=$DNS_TEST_DOMAIN")
+            fi
+        fi
+        if [ "${#env_args[@]}" -gt 0 ]; then
+            exec sudo -- env "${env_args[@]}" "$SELF_PATH" "$@"
+        fi
+        exec sudo -- "$SELF_PATH" "$@"
     fi
 }
 
-# Shared mutation entry sequence: elevate once, acquire exclusive lock, re-resolve invoker paths.
+# Shared mutation entry sequence: elevate once, acquire system + config locks,
+# re-resolve invoker paths. Every mutation goes through here or the config lock.
 enter_mutation_context() {
     maybe_elevate "$@"
     acquire_lock
     init_user_paths
+    if [ "${CONFIG_LOCK_IF_EXISTS:-0}" -eq 1 ]; then
+        acquire_config_lock if-exists
+    else
+        acquire_config_lock
+    fi
 }
 
-# Snapshot prior state across all managers, arm signal-safe rollback, clear other active overrides,
-# apply on target backend, verify lookup, run optional post-apply hook, disarm.
+# Refuse to start a new mutation on top of an interrupted transaction.
+refuse_if_journal() {
+    if journal_present; then
+        die "Interrupted transaction journal found at $JOURNAL_FILE. Run 'dns recover' to restore the previous DNS state first." "$EXIT_ABORT"
+    fi
+}
+
+# Snapshot prior state across all managers, journal it write-ahead, clear
+# other-manager overrides, apply, verify (direct + system), run optional
+# post-apply hook, commit. Any failure rolls back and verifies restoration.
 run_apply_transaction() {
     local post_apply_fn="$1"; shift
     local orig_backend="$BACKEND" mgr="" srvs=""
+    TX_BACKEND="$orig_backend"
     PREV_ACTIVE=0
     PREV_SERVERS=""
     PREV_MGRS=()
     PREV_MGR_SERVERS=()
     PREV_RES_STATE_BODY=""
     SWITCH_TARGET_REMOVED=()
+    UNRESTORABLE_MGRS=()
     ROLLBACK_FAILED_HINTS=()
     RESTORED_MGRS_SUMMARY=""
+    ROLLBACK_PARTIAL=0
 
-    if backend_op status; then
+    refuse_if_journal
+
+    if backend_op_for "$orig_backend" status; then
         PREV_ACTIVE=1
-        PREV_SERVERS="$(backend_op servers || true)"
+        PREV_SERVERS="$(backend_op_for "$orig_backend" servers || true)"
     fi
 
-    # Snapshot all currently active managers before clearing any other-manager overrides
+    # Snapshot all currently active managers before clearing any override.
+    # The manager is always passed explicitly; BACKEND/TX_BACKEND are never
+    # reassigned by these loops, so a signal handler cannot read a mutated
+    # transaction backend.
     mapfile -t PREV_MGRS < <(list_active_backends)
     for mgr in "${PREV_MGRS[@]}"; do
-        BACKEND="$mgr"
-        srvs="$(backend_op servers || true)"
+        srvs="$(backend_op_for "$mgr" servers || true)"
         PREV_MGR_SERVERS+=("$srvs")
         if [ "$mgr" = "systemd-resolved" ] && [ -r "$RESOLVED_STATE" ]; then
             PREV_RES_STATE_BODY="$(cat "$RESOLVED_STATE" 2>/dev/null || true)"
         fi
     done
-    BACKEND="$orig_backend"
 
+    # Unknown prior state aborts BEFORE any mutation: an active override whose
+    # servers cannot be captured must never be silently destroyed. (dns off
+    # is the escape hatch for corrupt overrides; dns on is not.)
+    local i=0
+    local -a check_arr=()
+    if [ "$PREV_ACTIVE" -eq 1 ]; then
+        read -ra check_arr <<< "$PREV_SERVERS"
+        if [ "${#check_arr[@]}" -eq 0 ] || ! validate_ips "${check_arr[@]}"; then
+            die "Active $orig_backend override has unknown/unparseable servers; refusing to change DNS. Inspect it manually first." "$EXIT_ABORT"
+        fi
+    fi
+    for (( i = 0; i < ${#PREV_MGRS[@]}; i++ )); do
+        read -ra check_arr <<< "${PREV_MGR_SERVERS[$i]}"
+        if [ "${#check_arr[@]}" -eq 0 ] || ! validate_ips "${check_arr[@]}"; then
+            die "Active ${PREV_MGRS[$i]} override has unknown/unparseable servers; refusing to change DNS. Inspect it manually first." "$EXIT_ABORT"
+        fi
+    done
+
+    # Write-ahead journal, then arm rollback.
+    TX_STATE="applying"
+    write_journal "applying" "$*" || die "Failed to write transaction journal: $JOURNAL_FILE" "$EXIT_ABORT"
     ROLLBACK_ARMED=1
 
-    # Remove overrides belonging to other managers inside the armed transaction
+    # Remove overrides belonging to other managers inside the armed
+    # transaction. Removal intent is journaled BEFORE each remove call, so
+    # a signal during removal still leaves a recoverable record and
+    # rollback restores every snapshot manager.
     for mgr in "${PREV_MGRS[@]}"; do
         [ "$mgr" = "$orig_backend" ] && continue
-        BACKEND="$mgr"
-        if backend_op remove; then
-            SWITCH_TARGET_REMOVED+=("$mgr")
+        if ! record_removal_intent "$mgr" "applying" "$*"; then
+            log_fail "Failed to journal removal of previous $mgr override before switching to $orig_backend."
+            if rollback; then
+                ROLLBACK_ARMED=0
+                clear_journal
+            else
+                print_rollback_failure_hints
+            fi
+            exit "$EXIT_BACKEND"
+        fi
+        if backend_op_for "$mgr" remove; then
             log_ok "Removed previous $mgr override before switching to $orig_backend."
         else
             local hint
             hint="$(backend_recovery_hint "$mgr")"
-            BACKEND="$orig_backend"
-            ROLLBACK_ARMED=0
             log_fail "Failed to remove previous $mgr override before switching to $orig_backend."
-            if [ "${#SWITCH_TARGET_REMOVED[@]}" -gt 0 ]; then
-                rollback || print_rollback_failure_hints
+            if rollback; then
+                ROLLBACK_ARMED=0
+                clear_journal
+            else
+                print_rollback_failure_hints
             fi
             [ -n "$hint" ] && printf '[INFO] Manual recovery command: %s\n' "$hint" >&2
             exit "$EXIT_BACKEND"
         fi
     done
-    BACKEND="$orig_backend"
 
-    if ! backend_op apply "$@"; then
-        ROLLBACK_ARMED=0
+    if ! backend_op_for "$orig_backend" apply "$@"; then
         if rollback; then
-            die "Failed to apply DNS via $BACKEND; rolled back to previous DNS (${RESTORED_MGRS_SUMMARY:-${PREV_SERVERS:-system default}})." "$EXIT_BACKEND"
+            ROLLBACK_ARMED=0
+            clear_journal
+            die "Failed to apply DNS via $orig_backend; rolled back to previous DNS (${RESTORED_MGRS_SUMMARY:-${PREV_SERVERS:-system default}})." "$EXIT_BACKEND"
         else
-            log_fail "Failed to apply DNS via $BACKEND; failed to restore previous DNS."
+            log_fail "Failed to apply DNS via $orig_backend; failed to restore previous DNS. Journal kept at $JOURNAL_FILE; run 'dns recover'."
             print_rollback_failure_hints
             exit "$EXIT_BACKEND"
         fi
     fi
     if ! check_lookup 3 "$@"; then
-        ROLLBACK_ARMED=0
         if rollback; then
-            die "DNS lookup check failed for '$TEST_DOMAIN'; rolled back to previous DNS (${RESTORED_MGRS_SUMMARY:-${PREV_SERVERS:-system default}}). Use --no-verify or DNS_TEST_DOMAIN for private networks." "$EXIT_LOOKUP"
+            ROLLBACK_ARMED=0
+            clear_journal
+            die "DNS verification failed for '$TEST_DOMAIN' (direct server probe: $LAST_DIRECT_RESULT; system resolution: $LAST_SYSTEM_RESULT); rolled back to previous DNS (${RESTORED_MGRS_SUMMARY:-${PREV_SERVERS:-system default}}). Use --no-verify or DNS_TEST_DOMAIN for private networks." "$EXIT_LOOKUP"
         else
-            log_fail "DNS lookup check failed for '$TEST_DOMAIN'; failed to restore previous DNS."
+            log_fail "DNS verification failed for '$TEST_DOMAIN'; failed to restore previous DNS. Journal kept at $JOURNAL_FILE; run 'dns recover'."
             print_rollback_failure_hints
             exit "$EXIT_LOOKUP"
         fi
     fi
     if [ -n "$post_apply_fn" ]; then
         if ! "$post_apply_fn" "$@"; then
-            ROLLBACK_ARMED=0
             if rollback; then
+                ROLLBACK_ARMED=0
+                clear_journal
                 die "Failed to write config file $CONFIG_FILE (refused symlink or I/O error); previous DNS restored (${RESTORED_MGRS_SUMMARY:-${PREV_SERVERS:-system default}})." "$EXIT_ABORT"
             else
-                log_fail "Failed to write config file $CONFIG_FILE (refused symlink or I/O error); failed to restore previous DNS."
+                log_fail "Failed to write config file $CONFIG_FILE; failed to restore previous DNS. Journal kept at $JOURNAL_FILE; run 'dns recover'."
                 print_rollback_failure_hints
                 exit "$EXIT_ABORT"
             fi
         fi
     fi
+    # Commit: verify the live backend state one last time before disarming.
+    if ! verify_backend_state "$orig_backend" "$*"; then
+        if rollback; then
+            ROLLBACK_ARMED=0
+            clear_journal
+            die "Post-apply state verification failed via $orig_backend; rolled back to previous DNS." "$EXIT_BACKEND"
+        else
+            log_fail "Post-apply state verification failed; failed to restore previous DNS. Journal kept at $JOURNAL_FILE; run 'dns recover'."
+            print_rollback_failure_hints
+            exit "$EXIT_BACKEND"
+        fi
+    fi
     ROLLBACK_ARMED=0
+    TX_STATE="committed"
+    clear_journal
+    TX_STATE="idle"
+}
+
+# Restore the pre-transaction state recorded in the journal. Recover semantics:
+# restore the journaled prior override state (for an interrupted `off`, that
+# means the override comes back; run `dns off` again to disable it).
+cmd_recover() {
+    [ $# -eq 0 ] || die "Unknown option for 'dns recover': $1 (Usage: dns recover [-h|--help])" "$EXIT_USAGE"
+    CONFIG_LOCK_IF_EXISTS=1
+    enter_mutation_context recover "$@"
+    if ! journal_present; then
+        log_skip "No interrupted transaction journal found; nothing to recover."
+        return 0
+    fi
+    BACKEND="$(shared_read_kv "$JOURNAL_FILE" "BACKEND" || true)"
+    case "$BACKEND" in
+        openresolv|NetworkManager|systemd-resolved) ;;
+        *) die "Journal at $JOURNAL_FILE records an unknown backend; inspect it manually." "$EXIT_ABORT" ;;
+    esac
+    TX_BACKEND="$BACKEND"
+    PREV_ACTIVE="$(shared_read_kv "$JOURNAL_FILE" "PREV_ACTIVE" || echo 0)"
+    PREV_SERVERS="$(shared_read_kv "$JOURNAL_FILE" "PREV_SERVERS" || true)"
+    PREV_MGRS=()
+    PREV_MGR_SERVERS=()
+    SWITCH_TARGET_REMOVED=()
+    UNRESTORABLE_MGRS=()
+    PREV_RES_STATE_BODY=""
+    ROLLBACK_PARTIAL=0
+    local mgr srvs removed_list snapshot_list unrestorable_list
+    snapshot_list="$(shared_read_kv "$JOURNAL_FILE" "SNAPSHOT_MGRS" || true)"
+    if [ -n "$snapshot_list" ]; then
+        # Current journal format: every snapshot manager is recorded, even
+        # one whose servers are empty/unparseable (unrestorable).
+        local -a snapshot_arr=()
+        read -ra snapshot_arr <<< "$snapshot_list"
+        for mgr in "${snapshot_arr[@]}"; do
+            case "$mgr" in
+                openresolv|NetworkManager|systemd-resolved) ;;
+                *) continue ;;
+            esac
+            srvs="$(shared_read_kv "$JOURNAL_FILE" "PREV_MGR_${mgr}" || true)"
+            PREV_MGRS+=("$mgr")
+            PREV_MGR_SERVERS+=("$srvs")
+        done
+    else
+        # Legacy journal: only managers with recorded servers are known.
+        for mgr in openresolv NetworkManager systemd-resolved; do
+            srvs="$(shared_read_kv "$JOURNAL_FILE" "PREV_MGR_${mgr}" || true)"
+            if [ -n "$srvs" ]; then
+                PREV_MGRS+=("$mgr")
+                PREV_MGR_SERVERS+=("$srvs")
+            fi
+        done
+    fi
+    unrestorable_list="$(shared_read_kv "$JOURNAL_FILE" "UNRESTORABLE" || true)"
+    if [ -n "$unrestorable_list" ]; then
+        read -ra UNRESTORABLE_MGRS <<< "$unrestorable_list"
+    fi
+    removed_list="$(shared_read_kv "$JOURNAL_FILE" "SWITCH_REMOVED" || true)"
+    if [ -n "$removed_list" ]; then
+        read -ra SWITCH_TARGET_REMOVED <<< "$removed_list"
+    else
+        # Journal may predate the switch bookkeeping: every other
+        # previously-active manager is treated as removal-intended.
+        # (Rollback restores the whole snapshot regardless of this list.)
+        for mgr in "${PREV_MGRS[@]}"; do
+            [ "$mgr" = "$BACKEND" ] && continue
+            SWITCH_TARGET_REMOVED+=("$mgr")
+        done
+    fi
+    if [ -r "$RESOLVED_STATE" ]; then
+        PREV_RES_STATE_BODY="$(cat "$RESOLVED_STATE" 2>/dev/null || true)"
+    fi
+    log_warn "Recovering interrupted transaction from journal $JOURNAL_FILE (backend: $BACKEND)."
+    if rollback; then
+        clear_journal
+        if [ "$ROLLBACK_PARTIAL" -eq 1 ]; then
+            log_fail "Recovery partially complete: restorable previous DNS restored (${RESTORED_MGRS_SUMMARY:-none}); unrestorable override(s) could not be restored: $UNRESTORABLE_LOST_SUMMARY. Journal cleared; those entries cannot be recovered."
+            exit "$EXIT_BACKEND"
+        fi
+        log_ok "Recovery complete: previous DNS restored (${RESTORED_MGRS_SUMMARY:-${PREV_SERVERS:-system default}})."
+    else
+        log_fail "Recovery failed; journal kept at $JOURNAL_FILE."
+        print_rollback_failure_hints
+        exit "$EXIT_BACKEND"
+    fi
 }
 
 persist_user_servers() {
@@ -1181,7 +2035,9 @@ cmd_on() {
     if [ "$NO_VERIFY" -eq 1 ]; then
         lookup_note="skipped (--no-verify)"
     elif [ "$LAST_LOOKUP_METHOD" = "indirect" ]; then
-        lookup_note="ok (indirect; install dig for direct server verification)"
+        lookup_note="ok (indirect system lookup; install dig for direct server verification)"
+    else
+        lookup_note="ok (direct server probe + system resolution)"
     fi
     if [ -n "$profile_name" ]; then
         log_ok "Custom DNS enabled (profile: $profile_name): $target"
@@ -1194,9 +2050,11 @@ cmd_on() {
 
 cmd_off() {
     [ $# -eq 0 ] || die "Unknown option for 'dns off': $1 (Usage: dns off [-h|--help])" "$EXIT_USAGE"
+    CONFIG_LOCK_IF_EXISTS=1
     enter_mutation_context off "$@"
+    refuse_if_journal
     local -a active_mgrs=() failed_mgrs=() recovery_hints=() cleared_mgrs=()
-    local mgr iface="" prev="" orig_backend=""
+    local mgr iface="" orig_backend=""
     detect_backend || true
     orig_backend="$BACKEND"
     mapfile -t active_mgrs < <(list_active_backends)
@@ -1205,15 +2063,63 @@ cmd_off() {
         log_skip "Custom DNS is already off (manager: $orig_backend)."
         return 0
     fi
+
+    # Transactional off: snapshot every active override, journal it
+    # write-ahead, then remove. A signal or failure mid-off rolls back to
+    # the journaled prior state (never "nothing changed" after a partial
+    # removal), and an interrupted process leaves the journal for
+    # `dns recover`, which restores that same prior override state.
+    # Unlike dns on, off is the user's escape hatch: a corrupt override
+    # with unknown/unparseable servers is still removed, with a clear
+    # warning that it cannot be restored on rollback. Such entries are
+    # journaled as UNRESTORABLE so rollback/recover never claim them.
+    PREV_MGRS=("${active_mgrs[@]}")
+    PREV_MGR_SERVERS=()
+    SWITCH_TARGET_REMOVED=()
+    UNRESTORABLE_MGRS=()
+    PREV_RES_STATE_BODY=""
+    ROLLBACK_FAILED_HINTS=()
+    RESTORED_MGRS_SUMMARY=""
+    ROLLBACK_PARTIAL=0
+    local srvs="" i=0
+    local -a check_arr=()
     for mgr in "${active_mgrs[@]}"; do
-        BACKEND="$mgr"
+        srvs="$(backend_op_for "$mgr" servers || true)"
+        PREV_MGR_SERVERS+=("$srvs")
+        if [ "$mgr" = "systemd-resolved" ] && [ -r "$RESOLVED_STATE" ]; then
+            PREV_RES_STATE_BODY="$(cat "$RESOLVED_STATE" 2>/dev/null || true)"
+        fi
+    done
+    for (( i = 0; i < ${#PREV_MGRS[@]}; i++ )); do
+        read -ra check_arr <<< "${PREV_MGR_SERVERS[$i]}"
+        if [ "${#check_arr[@]}" -eq 0 ] || ! validate_ips "${check_arr[@]}"; then
+            UNRESTORABLE_MGRS+=("${PREV_MGRS[$i]}")
+            log_warn "Active ${PREV_MGRS[$i]} override has unknown/unparseable servers; removing it anyway (dns off is the escape hatch), but it cannot be restored on rollback."
+        fi
+    done
+    TX_BACKEND="${active_mgrs[0]}"
+    BACKEND="$TX_BACKEND"
+    PREV_ACTIVE=1
+    PREV_SERVERS="${PREV_MGR_SERVERS[0]}"
+    TX_STATE="applying"
+    write_journal "off" "" || die "Failed to write transaction journal: $JOURNAL_FILE" "$EXIT_ABORT"
+    ROLLBACK_ARMED=1
+
+    for mgr in "${active_mgrs[@]}"; do
         iface=""
         if [ "$mgr" = "systemd-resolved" ]; then
             iface="$(shared_read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
         fi
-        prev="$(backend_op servers || true)"
-        if backend_op remove; then
-            log_ok "Removed $mgr override: $(backend_op override_path)"
+        # Journal removal intent BEFORE removing, so a signal during the
+        # remove cannot strand this manager outside the rollback set.
+        if ! record_removal_intent "$mgr" "off" ""; then
+            log_fail "Failed to journal removal of $mgr override."
+            failed_mgrs+=("$mgr")
+            recovery_hints+=("$(backend_recovery_hint "$mgr" "$iface")")
+            break
+        fi
+        if backend_op_for "$mgr" remove && verify_backend_state "$mgr" ""; then
+            log_ok "Removed $mgr override: $(backend_op_for "$mgr" override_path)"
             cleared_mgrs+=("$mgr")
         else
             log_fail "Failed to restore DNS via $mgr."
@@ -1221,9 +2127,20 @@ cmd_off() {
             recovery_hints+=("$(backend_recovery_hint "$mgr" "$iface")")
         fi
     done
-    BACKEND="$orig_backend"
     if [ "${#failed_mgrs[@]}" -gt 0 ]; then
         log_fail "Could not disable override(s) for: ${failed_mgrs[*]}"
+        if rollback; then
+            ROLLBACK_ARMED=0
+            clear_journal
+            if [ "$ROLLBACK_PARTIAL" -eq 1 ]; then
+                log_fail "Previous DNS partially restored (${RESTORED_MGRS_SUMMARY:-none}); unrestorable override(s) could not be restored: $UNRESTORABLE_LOST_SUMMARY."
+            else
+                log_fail "Previous DNS restored (${RESTORED_MGRS_SUMMARY:-$PREV_SERVERS}); custom DNS is still on."
+            fi
+        else
+            log_fail "Failed to restore previous DNS. Journal kept at $JOURNAL_FILE; run 'dns recover'."
+            print_rollback_failure_hints
+        fi
         local hint
         printf '[INFO] Manual recovery commands:\n' >&2
         for hint in "${recovery_hints[@]}"; do
@@ -1231,10 +2148,19 @@ cmd_off() {
         done
         exit "$EXIT_BACKEND"
     fi
+    ROLLBACK_ARMED=0
+    TX_STATE="committed"
+    clear_journal
+    TX_STATE="idle"
+    BACKEND="$orig_backend"
     local cleared_list
     cleared_list="$(printf '%s, ' "${cleared_mgrs[@]}")"
     cleared_list="${cleared_list%, }"
-    log_ok "Custom DNS disabled; original DNS restored (manager: $cleared_list, previous: ${prev:-system default})."
+    if [ "${#UNRESTORABLE_MGRS[@]}" -gt 0 ]; then
+        log_ok "Custom DNS disabled; original DNS restored (manager: $cleared_list; unrestorable override(s) removed: ${UNRESTORABLE_MGRS[*]})."
+    else
+        log_ok "Custom DNS disabled; original DNS restored (manager: $cleared_list, previous: ${PREV_SERVERS:-system default})."
+    fi
 }
 
 cmd_set() {
@@ -1271,6 +2197,7 @@ cmd_set() {
 
     # When saving a named profile, persist without altering active DNS unless updating default servers
     if [ -n "$TARGET_PROFILE" ]; then
+        acquire_config_lock
         persist_user_servers "${servers[@]}" \
             || die "Failed to write config file $CONFIG_FILE (refused symlink or I/O error)." "$EXIT_ABORT"
         log_ok "Saved profile '$TARGET_PROFILE': ${servers[*]} ($CONFIG_FILE)"
@@ -1306,7 +2233,9 @@ cmd_set() {
             if [ "$NO_VERIFY" -eq 1 ]; then
                 lookup_note="skipped (--no-verify)"
             elif [ "$LAST_LOOKUP_METHOD" = "indirect" ]; then
-                lookup_note="ok (indirect; install dig for direct server verification)"
+                lookup_note="ok (indirect system lookup; install dig for direct server verification)"
+            else
+                lookup_note="ok (direct server probe + system resolution)"
             fi
             log_ok "Saved personal DNS: ${servers[*]} ($CONFIG_FILE)"
             log_ok "Applied via $BACKEND | Previous: ${PREV_SERVERS:-system default} | Override: $(backend_op override_path)"
@@ -1315,6 +2244,7 @@ cmd_set() {
             save_config_and_report "${servers[@]}"
         fi
     else
+        acquire_config_lock
         save_config_and_report "${servers[@]}"
     fi
 
@@ -1356,6 +2286,9 @@ cmd_profiles() {
             name="${1:-}"
             [ -n "$name" ] || die "Profile name required (Usage: dns profiles rm <name>)." "$EXIT_USAGE"
             [ $# -eq 1 ] || die "Too many arguments for 'dns profiles rm'." "$EXIT_USAGE"
+            is_valid_profile_name "$name" || die "Invalid profile name: '$name'." "$EXIT_INVALID"
+            acquire_config_lock if-exists
+            read_conf
             [[ -v "PROFILES[$name]" ]] || die "Profile '$name' not found in $CONFIG_FILE." "$EXIT_USAGE"
             unset 'PROFILES[$name]'
             write_conf_state || die "Failed to update config file $CONFIG_FILE." "$EXIT_ABORT"
@@ -1374,7 +2307,7 @@ _dns_complete() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local cmds="set on off status presets profiles uninstall completion help --version -V --help -h"
+    local cmds="set on off status presets profiles recover uninstall completion help --version -V --help -h"
     local presets="cloudflare google quad9"
     local cfg="${DNS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/dns}/config"
     local profiles=""
@@ -1405,7 +2338,7 @@ _dns_complete() {
         completion)
             COMPREPLY=( $(compgen -W "bash" -- "$cur") ) ;;
         help)
-            COMPREPLY=( $(compgen -W "on off set status presets profiles uninstall completion" -- "$cur") ) ;;
+            COMPREPLY=( $(compgen -W "on off set status presets profiles recover uninstall completion" -- "$cur") ) ;;
     esac
 }
 complete -F _dns_complete dns
@@ -1457,7 +2390,7 @@ cmd_status() {
         local res_iface="" r_dns=""
         res_iface="$(shared_read_kv "$RESOLVED_STATE" "INTERFACE" || true)"
         if [ -n "$res_iface" ] && command -v resolvectl >/dev/null 2>&1 \
-            && r_dns="$(resolvectl dns "$res_iface" 2>/dev/null)"; then
+            && r_dns="$(exec 8>&- 9>&-; resolvectl dns "$res_iface" 2>/dev/null)"; then
             r_dns="$(_resolved_parse_value "$r_dns")"
             active="$(filter_stub_servers "$r_dns")"
         fi
@@ -1466,12 +2399,15 @@ cmd_status() {
             log_warn "Could not read live DNS servers for systemd-resolved link '${res_iface:-unknown}' (expected: ${expected:-unknown})."
         fi
     fi
-    if [ -z "$active" ] && [ "$live_unreadable" -eq 0 ] && [ -n "$expected" ]; then
-        active="$expected"
+    # Never substitute expected servers for missing live servers: that would
+    # mask a broken live configuration. Report the gap instead.
+    if [ -z "$active" ] && [ "$live_unreadable" -eq 0 ] && [ -n "$expected" ] && [ "$state" = "on" ]; then
+        live_unreadable=1
+        log_warn "Could not read live DNS servers from the system resolver (expected: $expected)."
     fi
     if [ -z "$active" ] && [ "$live_unreadable" -eq 0 ] && command -v resolvectl >/dev/null 2>&1; then
         local r_dns=""
-        r_dns="$(resolvectl dns 2>/dev/null | sed -E 's/^[^:]*:[[:space:]]*//' | tr '\n' ' ' || true)"
+        r_dns="$(exec 8>&- 9>&-; resolvectl dns 2>/dev/null | sed -E 's/^[^:]*:[[:space:]]*//' | tr '\n' ' ' || true)"
         active="$(filter_stub_servers "$r_dns")"
     fi
     if [ "$fast" -eq 1 ]; then
@@ -1485,25 +2421,57 @@ cmd_status() {
         else
             lookup_line="failed"
         fi
-        [ "$LAST_LOOKUP_METHOD" = "indirect" ] && lookup_line="${lookup_line} (indirect)"
+        if [ "$LAST_LOOKUP_METHOD" = "indirect" ]; then
+            lookup_line="${lookup_line} (indirect system lookup)"
+        else
+            lookup_line="${lookup_line} (direct: $LAST_DIRECT_RESULT, system: $LAST_SYSTEM_RESULT)"
+        fi
     fi
     local servers_display="${active:-none}"
     [ "$live_unreadable" -eq 1 ] && servers_display="unreadable"
     printf 'Custom DNS : %s\nServers    : %s\nSaved      : %s\nConfig     : %s\nManager    : %s\nLookup     : %s\n' \
         "$state" "$servers_display" "${CFG_SERVERS:-none}" "$CONFIG_FILE" "$mgr_line" "$lookup_line"
-    if [ "$state" = "on" ] && [ -n "$expected" ] && [ -n "$active" ]; then
-        local exp_norm act_norm
-        exp_norm="$(normalize_server_set "$expected")"
+    if [ "$state" = "on" ] && [ -n "$active" ]; then
+        # Drift is judged against what the user saved (default + profiles),
+        # not only against the override file: editing the override itself
+        # must not move both sides of the comparison. The override is still
+        # checked so resolv.conf diverging from it warns even when the live
+        # servers happen to match some other saved candidate. With no saved
+        # config at all there is no expectation to drift from (the override
+        # may be another user's), so only the override check applies.
+        local act_norm cand_label="" cand_match=0 override_match=1
         act_norm="$(normalize_server_set "$active")"
-        if [ "$exp_norm" != "$act_norm" ]; then
+        if [ -n "$CFG_SERVERS" ]; then
+            cand_label="saved default $CFG_SERVERS"
+            [ "$(normalize_server_set "$CFG_SERVERS")" = "$act_norm" ] && cand_match=1
+        fi
+        if [ "${#PROFILES[@]}" -gt 0 ]; then
+            local pname
+            for pname in "${!PROFILES[@]}"; do
+                cand_label="${cand_label:+$cand_label; }profile '$pname' ${PROFILES[$pname]}"
+                [ "$(normalize_server_set "${PROFILES[$pname]}")" = "$act_norm" ] && cand_match=1
+            done
+        fi
+        if [ -n "$expected" ] && [ "$(normalize_server_set "$expected")" != "$act_norm" ]; then
+            override_match=0
+        fi
+        if [ -n "$cand_label" ] && [ "$cand_match" -eq 0 ]; then
+            log_warn "DNS drift detected! Expected: $cand_label | Actual: $active"
+        elif [ "$override_match" -eq 0 ]; then
             log_warn "DNS drift detected! Expected: $expected | Actual: $active"
         fi
     fi
-    if shared_path_present "$NM_DROPIN"; then
+    if is_managed_nm_dropin "$NM_DROPIN" || is_managed_nm_dropin "$LEGACY_NM_DROPIN"; then
         printf '[INFO] Note: NetworkManager override under %s does not survive a reboot.\n' "$NM_DIR"
     fi
-    if shared_path_present "$OLD_NM_DROPIN" && ! is_managed_nm_dropin "$OLD_NM_DROPIN"; then
-        log_warn "Unmanaged file left untouched: $OLD_NM_DROPIN (not created by dns)"
+    local unmanaged_f
+    for unmanaged_f in "$NM_DROPIN" "$LEGACY_NM_DROPIN" "$OLD_NM_DROPIN"; do
+        if shared_path_present "$unmanaged_f" && ! is_managed_nm_dropin "$unmanaged_f"; then
+            log_warn "Unmanaged file left untouched: $unmanaged_f (not created by dns)"
+        fi
+    done
+    if journal_present; then
+        log_warn "Interrupted transaction journal found at $JOURNAL_FILE; run 'dns recover' to restore the previous DNS state."
     fi
 }
 
@@ -1515,6 +2483,33 @@ cmd_uninstall() {
             *) die "Unknown option for 'dns uninstall': $1 (Usage: dns uninstall [--dry-run] [-h|--help])" "$EXIT_USAGE" ;;
         esac
     done
+    load_install_manifest
+    if [ "$dry_run" -eq 1 ]; then
+        # Preview only: no lock, no elevation, no changes.
+        run_uninstall "$dry_run"
+        return $?
+    fi
+    # Real uninstall is a mutation: serialize it like every other mutation.
+    # Elevate once when system state must be reverted; a user-files-only
+    # uninstall stays unprivileged under the config lock.
+    local system_state=0
+    # The journal lives in the root-owned runtime directory; if that
+    # directory exists but is not readable by this user, journal state
+    # cannot be checked unprivileged, so elevate to check/remove it.
+    if journal_present || { [ -d "$RUNTIME_DIR" ] && [ ! -x "$RUNTIME_DIR" ]; } \
+        || is_managed_resolved_state "$RESOLVED_STATE" \
+        || is_managed_nm_dropin "$NM_DROPIN" || is_managed_nm_dropin "$LEGACY_NM_DROPIN" \
+        || is_managed_nm_dropin "$OLD_NM_DROPIN" \
+        || { is_openresolv_available && openresolv_any_active; }; then
+        system_state=1
+    fi
+    if [ "$system_state" -eq 1 ] || [ "$(id -u)" -eq 0 ]; then
+        CONFIG_LOCK_IF_EXISTS=1
+        enter_mutation_context uninstall "$@"
+        load_install_manifest
+    else
+        acquire_config_lock if-exists
+    fi
     run_uninstall "$dry_run"
 }
 
@@ -1545,12 +2540,15 @@ print_help() {
         completion)
             printf 'Usage: dns completion bash [-h|--help]\n'
             printf 'Print Bash tab completion script.\n' ;;
+        recover)
+            printf 'Usage: dns recover [-h|--help]\n'
+            printf 'Restore the previous DNS state recorded in the transaction journal after an interrupted change.\n' ;;
         uninstall)
             printf 'Usage: dns uninstall [--dry-run] [-h|--help]\n'
             printf 'Revert all active DNS overrides, remove all app files,\n'
             printf 'and verify complete removal. Use --dry-run to preview without changes.\n' ;;
         *)
-            printf 'Usage: dns <on|off|set|status|presets|profiles|completion|uninstall|help> [options]\n\n'
+            printf 'Usage: dns <on|off|set|status|presets|profiles|recover|completion|uninstall|help> [options]\n\n'
             printf 'Commands:\n'
             printf '  set [name] <ip...>  Save default DNS servers or a named profile to %s\n' "$CONFIG_FILE"
             printf '  on [name]           Enable default DNS or a named profile\n'
@@ -1558,6 +2556,7 @@ print_help() {
             printf '  status              Show state, servers, config, manager, lookup, and drift\n'
             printf '  presets             List optional built-in presets (%s)\n' "$preset_list"
             printf '  profiles [list|rm]  List or remove saved named profiles\n'
+            printf '  recover             Restore previous DNS from the transaction journal\n'
             printf '  completion bash     Print Bash tab completion script\n'
             printf '  uninstall           Revert DNS, remove all files, and verify\n'
             printf '  --version, -V       Print installed version (%s)\n' "$DNS_VERSION"
@@ -1593,9 +2592,10 @@ main() {
         status)     cmd_status "$@" ;;
         presets)    cmd_presets "$@" ;;
         profiles)   cmd_profiles "$@" ;;
+        recover)    cmd_recover "$@" ;;
         completion) cmd_completion "$@" ;;
         uninstall)  cmd_uninstall "$@" ;;
-        *) die "Unknown command: $sub (Usage: dns <on|off|set|status|presets|profiles|completion|uninstall|help>)" "$EXIT_USAGE" ;;
+        *) die "Unknown command: $sub (Usage: dns <on|off|set|status|presets|profiles|recover|completion|uninstall|help>)" "$EXIT_USAGE" ;;
     esac
 }
 
