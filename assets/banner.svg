@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 380" role="img" aria-label="dnsctl — Personal DNS for Linux, under your control">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070d1f"/>
+      <stop offset="0.55" stop-color="#0b1a33"/>
+      <stop offset="1" stop-color="#0d2f47"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <path d="M44 0H0v44" fill="none" stroke="#ffffff" stroke-opacity="0.045"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="380" fill="url(#bg)"/>
+  <rect width="1280" height="380" fill="url(#grid)"/>
+  <ellipse cx="1060" cy="60" rx="420" ry="240" fill="url(#glow)"/>
+  <ellipse cx="150" cy="360" rx="380" ry="200" fill="url(#glow)"/>
+
+  <!-- network motif -->
+  <g stroke="#7dd3fc" stroke-opacity="0.35" stroke-width="2">
+    <path d="M930 300 1030 210 1140 260 1210 150"/>
+    <path d="M1030 210 1085 110 1210 150"/>
+    <path d="M930 300 1010 340 1140 260"/>
+  </g>
+  <g>
+    <circle cx="930" cy="300" r="7" fill="#22d3ee"/>
+    <circle cx="1030" cy="210" r="9" fill="#34d399"/>
+    <circle cx="1140" cy="260" r="7" fill="#7dd3fc"/>
+    <circle cx="1085" cy="110" r="6" fill="#22d3ee"/>
+    <circle cx="1210" cy="150" r="8" fill="#34d399"/>
+    <circle cx="1010" cy="340" r="5" fill="#7dd3fc"/>
+  </g>
+
+  <!-- logo mark -->
+  <g transform="translate(96 78)">
+    <rect width="224" height="224" rx="52" fill="#0b1226" fill-opacity="0.55"/>
+    <rect width="224" height="224" rx="52" fill="none" stroke="#ffffff" stroke-opacity="0.16"/>
+    <g fill="none" stroke="url(#accent)" stroke-width="7" stroke-linecap="round">
+      <path d="M70 54v116"/>
+      <path d="M70 54h34a58 58 0 0 1 0 116H70"/>
+    </g>
+    <g stroke="#7dd3fc" stroke-opacity="0.55" stroke-width="3">
+      <path d="M70 54 142 84"/>
+      <path d="M142 84 104 170"/>
+      <path d="M70 170 104 170"/>
+    </g>
+    <circle cx="70" cy="54" r="11" fill="#22d3ee"/>
+    <circle cx="142" cy="84" r="9" fill="#34d399"/>
+    <circle cx="104" cy="170" r="9" fill="#7dd3fc"/>
+    <circle cx="70" cy="170" r="11" fill="#22d3ee"/>
+  </g>
+
+  <text x="372" y="172" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="92" font-weight="700" letter-spacing="-2" fill="#f4f8ff">dns<tspan fill="url(#accent)">ctl</tspan></text>
+  <text x="376" y="222" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" fill="#b8c7de">Personal DNS for Linux, under your control.</text>
+
+  <g font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">
+    <rect x="376" y="256" width="118" height="40" rx="20" fill="#ffffff" fill-opacity="0.07" stroke="#ffffff" stroke-opacity="0.18"/>
+    <text x="435" y="282" text-anchor="middle" fill="#e6eefc">v1.0.2</text>
+    <rect x="510" y="256" width="118" height="40" rx="20" fill="#ffffff" fill-opacity="0.07" stroke="#ffffff" stroke-opacity="0.18"/>
+    <text x="569" y="282" text-anchor="middle" fill="#e6eefc">Linux</text>
+    <rect x="644" y="256" width="118" height="40" rx="20" fill="#ffffff" fill-opacity="0.07" stroke="#ffffff" stroke-opacity="0.18"/>
+    <text x="703" y="282" text-anchor="middle" fill="#e6eefc">MIT</text>
+    <rect x="778" y="256" width="196" height="40" rx="20" fill="#ffffff" fill-opacity="0.07" stroke="#ffffff" stroke-opacity="0.18"/>
+    <text x="876" y="282" text-anchor="middle" fill="#e6eefc">No dependencies</text>
+  </g>
+</svg>

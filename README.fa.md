@@ -1,101 +1,108 @@
+<div align="center">
+
+<img src="assets/banner.svg" alt="dnsctl — Personal DNS for Linux, under your control" width="100%">
+
+<br>
+
+[![Platform](https://img.shields.io/badge/platform-Linux-0b1a33?style=flat-square)](docs/linux.fa.md)
+[![Version](https://img.shields.io/badge/version-v1.0.2-0e7490?style=flat-square)](docs/linux.fa.md)
+[![Dependencies](https://img.shields.io/badge/dependencies-none-059669?style=flat-square)](#پیش‌نیازها)
+[![License](https://img.shields.io/badge/license-MIT-334155?style=flat-square)](LICENSE)
+
+[English](README.md) · **فارسی**
+
+</div>
+
 <div dir="rtl">
 
-[English](README.md) | **فارسی**
+`dnsctl` ابزاری کوچک و شفاف برای جابه‌جایی سرورهای DNS شخصی شما در لینوکس است. تنظیمات شما در پوشه Home ذخیره می‌شود، هیچ فایل ماندگاری در `/etc` ساخته نمی‌شود و هر تغییر راستی‌آزمایی می‌شود؛ اگر چیزی درست پیش نرود، همه‌چیز به‌صورت خودکار به وضعیت قبلی برمی‌گردد.
 
-# dns
+<div align="center">
+<img src="assets/demo.gif" alt="نمایش ترمینال dnsctl: set، on، status، off" width="820">
+</div>
 
-ابزاری مینیمال و شفاف، بدون وابستگی شخص ثالث برای مدیریت DNSهای شخصی و خصوصی در لینوکس؛ تمام تنظیمات در پوشه Home هر کاربر ذخیره می‌شود، هیچ فایل ماندگاری در `/etc` ساخته نمی‌شود، هر تغییر راستی‌آزمایی می‌شود و سیستم حذف کامل (محلی و از طریق `curl`) بازگشت کامل تغییرات را بررسی می‌کند.
-
-![Platform](https://img.shields.io/badge/platform-Linux-blue) ![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen) ![License](https://img.shields.io/badge/license-MIT-green)
-
-## ویژگی‌های کلیدی
-
-- **دستور یکپارچه و ساده**: فقط یک دستور `dns` (`dns set`، `dns on`، `dns off`، `dns status`، `dns presets`، `dns profiles`، `dns recover`، `dns completion`، `dns uninstall`، `dns --version`، `dns help`) بدون هیچ symlink اضافه.
-- **پروفایل‌های نام‌دار و تشخیص تغییر ناخواسته**: ذخیره چندین پروفایل (`dns set work 10.0.0.2`، `dns on work`، `dns profiles`، `dns profiles rm work`)، هشدار drift در `dns status` و تکمیل خودکار Bash در پوشه Home بدون ویرایش فایل‌های راه‌اندازی پوسته.
-- **ذخیره‌سازی در Home و احترام به حریم خصوصی**: سرورهای شخصی شما در `~/.config/dns/config` (`0600`) ذخیره می‌شوند، هیچ فایل ماندگاری در `/etc` ایجاد نمی‌شود، هنگام خاموش بودن نیازی به `sudo` نیست و اگر هیچ DNS شخصی ست نشده باشد برنامه هرگز بی‌سروصدا به DNS عمومی وصل نمی‌شود.
-- **ایمن همراه با بازگشت ژورنال‌دار**: پیش از هر تغییر، وضعیت قبلی را در یک ژورنال write-ahead ثبت می‌کند، هم پاسخ مستقیم سرورها و هم resolution مؤثر سیستم را بررسی می‌کند و در صورت خطای اعمال، خطای راستی‌آزمایی، خطای نوشتن یا سیگنال قطع (`SIGINT`/`SIGTERM`/`SIGHUP`) بازمی‌گردد و درستی بازگشت را هم بررسی می‌کند. اگر فرایند وسط تغییر کشته شود یا crash کند، دستور `dns recover` وضعیت قبلی ثبت‌شده را بازمی‌گرداند. دستور `dns off` راه فرار کاربر است: override خرابی که سرورهایش خوانا نیستند را هم حذف می‌کند و هشدار می‌دهد که چنین ورودی‌ای در rollback قابل بازگردانی نیست؛ ژورنال در دایرکتوری `/run/dnsctl` متعلق به root (مجوز `0700`، که قفل سیستمی هم همان‌جاست) قرار دارد و پس از ریبوت باقی نمی‌ماند (overrideهای گذرای NetworkManager و systemd-resolved هم آن‌وقت از بین می‌روند).
-- **شفافیت کامل**: نصب، تغییر DNS و حذف نصب دقیقاً مسیر فایل‌ها، مدیر DNS، وضعیت قبل و بعد و نتیجه راستی‌آزمایی را نمایش می‌دهند.
-- **حذف تک‌مرجع و راستی‌آزمایی‌شده**: فایل اجرایی `dns` تنها منبع منطق حذف در `dns uninstall`، `./uninstall`، `./linux/uninstall.sh` و حذف از راه دور (`curl | bash`) است—حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد. از `--dry-run` پشتیبانی می‌کند، فایل‌های موقت را پاک می‌کند و اگر چیزی باقی بماند صادقانه گزارش می‌دهد.
-- **دانلود از نسخه تگ‌شده**: نصب و حذف از راه دور به‌صورت پیش‌فرض از تگ انتشار (`v1.0.2`) و فقط با HTTPS دانلود می‌کنند (`DNS_BASE_URL` باید `https://` باشد)، با timeout، سقف حجم، بررسی syntax و نسخه مورد انتظار، و راستی‌آزمایی SHA-256 هرگاه انتشار `SHA256SUMS` داشته باشد (اگر manifest موجود باشد ولی ورودی لازم را نداشته باشد، عملیات متوقف می‌شود) (یا خودتان `DNS_EXPECTED_SHA256_DNS` / `DNS_EXPECTED_SHA256_INSTALL_SH` را تنظیم کنید). بررسی syntax/نسخه به‌تنهایی اصالت را ثابت نمی‌کند؛ تا وقتی checksum امضاشده نباشد، HTTPS و تگ پین‌شده مبنای اعتمادند. دانلود ناموفق یا ناقص هیچ تغییری روی سیستم اعمال نمی‌کند.
-- **بدون وابستگی شخص ثالث**: فقط Bash و ابزارهای استاندارد لینوکس (بخش پیش‌نیازها). نصب‌کننده تراکنشی است (staging، راستی‌آزمایی و rollback در صورت خطا)، آرگومان ناشناخته، باینری بیگانه و downgrade را رد می‌کند، از `--dry-run` / `--force` / `--no-completion` پشتیبانی می‌کند و یک install manifest ثبت می‌کند تا حذف نصب، محل‌های نصب سفارشی را پیدا کند.
-
-## پیش‌نیازها
-
-- **فقط لینوکس**: Bash نسخه ۴ به بالا، `flock`، `timeout`، `getent`، `sudo` (فقط برای تغییر DNS سیستم)، `curl` (فقط برای نصب/حذف از راه دور) و یکی از مدیران `openresolv` (`resolvconf`)، `NetworkManager` (`nmcli`) یا `systemd-resolved` (`resolvectl`).
-
-## نصب سریع
-
-**نصب از راه دور** (تگ انتشار `v1.0.2`):
+## نصب
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.2/install | bash
 ```
 
-**روش امن‌تر (ابتدا دانلود و بررسی کنید)**:
+ترجیح می‌دهید اول بخوانید، بعد اجرا کنید؟ نصب‌کننده را دانلود و بررسی کنید:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.2/install -o install && less install && bash install
+curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.2/install -o install
+less install
+bash install
 ```
 
-**نصب از مخزن محلی**:
+نصب از مخزن محلی:
 
 ```bash
 ./install
 ```
 
-## استفاده پایه
+## استفاده
 
 ```bash
-dns set 10.0.0.2 10.0.0.3   # save default DNS servers in ~/.config/dns/config (no sudo when off)
-dns set work cloudflare     # save a named profile
-dns on                      # enable default DNS (refuses until you run dns set)
-dns on work                 # enable a named profile
-dns profiles                # list saved profiles (remove with: dns profiles rm work)
-dns status                  # show state, servers, config, manager, lookup, and drift warnings
-dns status --fast           # show status immediately without running a lookup probe
-dns off                     # disable custom DNS and restore original system DNS
-dns presets                 # list optional built-in presets (cloudflare, google, quad9)
-dns --version               # print installed version (v1.0.2)
+dns set 1.1.1.1        # save your DNS servers
+dns on                 # enable them
+dns status             # see what is active right now
+dns off                # restore your original DNS
 ```
 
-در شبکه‌های خصوصی یا آفلاین که دامنه `example.com` حل نمی‌شود، می‌توانید `--no-verify` را به `dns on` / `dns set` بدهید یا `DNS_TEST_DOMAIN` را تنظیم کنید. همه زیردستورها از `-h` / `--help` پشتیبانی می‌کنند.
+کل روند کار همین است. چند دستور اضافه برای وقتی به آن‌ها نیاز دارید:
 
-## حذف کامل برنامه
+| دستور | کاربرد |
+| --- | --- |
+| `dns set work cloudflare` | ذخیره پروفایل نام‌دار از یک پیش‌تنظیم |
+| `dns on work` | فعال‌کردن یک پروفایل نام‌دار |
+| `dns profiles` | نمایش پروفایل‌های ذخیره‌شده |
+| `dns presets` | پیش‌تنظیم‌های داخلی: `cloudflare`، `google`، `quad9` |
+| `dns status --fast` | وضعیت بدون تست lookup |
+| `dns recover` | بازگردانی وضعیت قبلی پس از crash یا `kill -9` |
+| `dns uninstall` | حذف کامل و راستی‌آزمایی نبود هیچ باقی‌مانده‌ای |
+| `dns --version` | نمایش نسخه نصب‌شده |
 
-تغییرات فعال DNS را فوراً بازمی‌گرداند (حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد)، تمام فایل‌های `dns` و فایل‌های موقت را حذف می‌کند، پوشه `~/.config/dns` را فقط در صورت خالی بودن برمی‌دارد و در پایان نبود هرگونه باقی‌مانده را راستی‌آزمایی می‌کند.
+همه زیردستورها از `-h` / `--help` پشتیبانی می‌کنند.
 
-**حذف از راه دور** (تگ انتشار `v1.0.2`):
+## چرا dnsctl
+
+- **ذخیره‌سازی در Home.** تنظیمات شما در `~/.config/dns/config` با مجوز `0600` است؛ بدون فایل ماندگار در `/etc`، بدون پردازش پس‌زمینه و بدون ویرایش فایل‌های راه‌اندازی پوسته.
+- **تغییر راستی‌آزمایی‌شده.** پیش از جابه‌جایی، وضعیت قبلی در ژورنال ثبت می‌شود و پس از آن، هم پاسخ سرورها و هم resolution مؤثر سیستم بررسی می‌شود. هر خطایی یعنی بازگشت دقیق به همان وضعیت قبلی.
+- **ایمن در برابر crash.** اگر فرایند وسط تغییر کشته شود، `dns recover` وضعیت ثبت‌شده را بازمی‌گرداند و `dns off` همیشه کار می‌کند، حتی با override خراب.
+- **وضعیت صادقانه.** دستور `dns status` سرورهای زنده و مدیر فعال را نشان می‌دهد و اگر چیزی پشت سر شما DNS را عوض کرده باشد، هشدار می‌دهد.
+- **سازگار با سیستم شما.** هر سه مدیر NetworkManager و openresolv و systemd-resolved پشتیبانی و به‌صورت خودکار تشخیص داده می‌شوند.
+- **بدون وابستگی شخص ثالث.** فقط Bash و ابزارهای استاندارد لینوکس.
+
+## پیش‌نیازها
+
+لینوکس با Bash نسخه ۴ به بالا، `flock`، `timeout` و `getent` و برای تغییر DNS سیستم، `sudo`. ابزار `curl` فقط برای نصب و حذف از راه دور لازم است. یکی از مدیران DNS هم باید حاضر باشد: NetworkManager یا openresolv یا systemd-resolved.
+
+در شبکه‌های خصوصی یا آفلاین که `example.com` حل نمی‌شود، به `dns on` / `dns set` گزینه `--no-verify` بدهید یا `DNS_TEST_DOMAIN` را روی دامنه‌ای بگذارید که حل می‌شود.
+
+## حذف برنامه
+
+```bash
+dns uninstall            # add --dry-run to preview first
+```
+
+این دستور override فعال را بازمی‌گرداند، دستور نصب‌شده و تنظیمات ذخیره‌شده را حذف می‌کند و راستی‌آزمایی می‌کند که چیزی باقی نمانده باشد. حتی اگر `~/.local/bin/dns` از قبل پاک شده باشد هم کار می‌کند:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.2/uninstall | bash
 ```
 
-**پیش‌نمایش حذف از راه دور بدون اعمال تغییر**:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/um-ellie/dnsctl/v1.0.2/uninstall | bash -s -- --dry-run
-```
-
-**حذف از طریق دستور نصب‌شده یا مخزن محلی**:
-
-```bash
-dns uninstall               # or: dns uninstall --dry-run
-./uninstall                 # or: ./uninstall --dry-run
-./linux/uninstall.sh        # or: ./linux/uninstall.sh --dry-run
-```
-
 ## نکته امنیتی
 
-فایل اجرایی `dns` در پوشه Home شما (`~/.local/bin/dns`) نصب می‌شود و برای تغییر DNS سیستم، از مسیر canonical خودش با `sudo` اجرا می‌شود. **محدودیت امنیتی**: هر برنامه‌ای که با دسترسی کاربر شما اجرا شود می‌تواند فایل‌های پوشه Home از جمله `~/.local/bin/dns` را تغییر دهد و در اجرای بعدی با دسترسی `sudo` اجرا شود. **هرگز به این اسکریپت دسترسی sudo بدون رمز (NOPASSWD) ندهید.** overrideهای مسیر مثل `DNS_ROOT` برای عملیات privileged نادیده گرفته می‌شوند (فقط برای تست‌ها و پشت `DNS_TEST_MODE=1` هستند). جداکردن یک helper کوچکِ متعلق به root کار آینده است.
+دستور `dns` در پوشه Home شما (`~/.local/bin/dns`) نصب می‌شود و برای تغییر DNS سیستم، خودش را با `sudo` اجرا می‌کند. یعنی هر برنامه‌ای که با دسترسی کاربر شما اجرا شود می‌تواند آن را تغییر دهد و در اجرای بعدی دسترسی root بگیرد. **هرگز به این اسکریپت دسترسی sudo بدون رمز (NOPASSWD) ندهید.** جداکردن یک helper کوچک متعلق به root کار آینده است؛ جزئیات کامل این محدودیت در [راهنمای کامل](docs/linux.fa.md) آمده است.
 
-## مستندات کامل
+## مستندات
 
-پیش از استفاده، جزئیات فنی کامل شامل تمام فایل‌های لمس‌شده، تغییرات سیستم‌عامل، قوانین سطح دسترسی، ماندگاری پس از ریبوت، کدهای خروج و دستورات بازگردانی دستی را ببینید:
-
-- [راهنمای کامل لینوکس](docs/linux.fa.md) ([Linux Detailed Guide](docs/linux.md))
+- [راهنمای کامل لینوکس](docs/linux.fa.md) — همه فایل‌های لمس‌شده، قوانین دسترسی، کدهای خروج و بازگردانی دستی
+- [Detailed Linux guide](docs/linux.md) — English version
 
 ## مجوز
 
-منتشرشده تحت [مجوز MIT](LICENSE).
+[MIT](LICENSE)
 
 </div>

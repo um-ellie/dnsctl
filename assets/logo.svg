@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="dnsctl logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1226"/>
+      <stop offset="1" stop-color="#123a5c"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="224" height="224" rx="52" fill="url(#bg)"/>
+  <rect x="8" y="8" width="224" height="224" rx="52" fill="none" stroke="#ffffff" stroke-opacity="0.14"/>
+  <g fill="none" stroke="url(#accent)" stroke-width="7" stroke-linecap="round">
+    <path d="M78 62v116"/>
+    <path d="M78 62h34a58 58 0 0 1 0 116H78"/>
+  </g>
+  <g stroke="#7dd3fc" stroke-opacity="0.55" stroke-width="3">
+    <path d="M78 62 150 92"/>
+    <path d="M150 92 112 178"/>
+    <path d="M78 178 112 178"/>
+  </g>
+  <circle cx="78" cy="62" r="11" fill="#22d3ee"/>
+  <circle cx="150" cy="92" r="9" fill="#34d399"/>
+  <circle cx="112" cy="178" r="9" fill="#7dd3fc"/>
+  <circle cx="78" cy="178" r="11" fill="#22d3ee"/>
+</svg>

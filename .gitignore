@@ -26,9 +26,9 @@ test-output/
 *.log
 
 # Local config and secrets (never commit real DNS configs or credentials)
-/etc/
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 
@@ -37,6 +37,8 @@ dist/
 build/
 *.deb
 *.tar.gz
+*.zip
 
-# AI agent local state (uncomment the ones you use)
-.agents
+# AI agent local state
+.agents/
+.specify/
